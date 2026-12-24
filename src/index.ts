@@ -6,3 +6,4 @@ export type { TranscriptLine } from "./transcript.ts";
 export { ActionFailed, CallTimeout, createWorld, type Session, type SessionInfo, World, type WorldOptions } from "./world.ts";
 export { type DockerSandboxOptions, dockerSandboxes, type Sandbox, type Sandboxes } from "./sandbox.ts";
 export { type BlobRef, type Blobs, postgresBlobs } from "./blobs.ts";
+export { nextAfter } from "./schedules.ts";

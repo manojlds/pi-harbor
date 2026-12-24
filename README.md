@@ -122,6 +122,12 @@ partial answer every 100 ms, which is how finely a stream shows it (Durable's de
   again; a failing app write changes nothing and the session goes on; a server that lost the session has its app
   write rolled back with its refused commit.
 
+## Scheduled actions
+
+A schedule with `action: "<name>"` runs that action of the agent at each due time, with `content` (JSON text) as its
+input, instead of sending `content` to the model: for scheduled work that is the app's own code, such as making a card.
+The action's `requestId` is `schedule:<id>:<due time>`, for it to key what it does on.
+
 ## When a run ends
 
 `onSettled(context, outcome)` on an agent's definition is called on the server holding the session when the run of

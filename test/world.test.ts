@@ -95,6 +95,26 @@ describe("world", () => {
 		expect((await a.sessions.get(sessionId).transcript()).filter((line) => line.kind === "pi.user")).toHaveLength(users);
 	}, 30_000);
 
+	it("a schedule can run an action instead of sending an input", async () => {
+		const [a, b] = worlds as [World, World];
+		const sessionId = newSessionId();
+		const id = `action-${sessionId}`;
+		await a.schedules.set(id, { agent: AGENT, sessionId, action: "note", content: JSON.stringify({ text: "tick" }), everyMs: 300 });
+		const notes = async () =>
+			(await b.sessions.get(sessionId).transcript()).filter((line) => line.kind === "app.note" && (line.data as { text?: string }).text === "tick").length;
+		await until("two runs of the action", async () => (await notes()) >= 2);
+		await a.schedules.remove(id);
+		// The model was never asked, and each due time ran the action once.
+		const transcript = await a.sessions.get(sessionId).transcript();
+		expect(transcript.filter((line) => line.kind === "pi.user")).toHaveLength(0);
+		const calls = await a.pool.query<{ n: string; runs: string }>(
+			"SELECT count(*) AS n, count(DISTINCT request_id) AS runs FROM pw_calls WHERE session_id = $1 AND kind = 'note' AND status = 'done'",
+			[sessionId],
+		);
+		expect(Number(calls.rows[0]?.n)).toBe(await notes());
+		expect(calls.rows[0]?.n).toBe(calls.rows[0]?.runs);
+	}, 30_000);
+
 	it("a blob put through one server is read through the other", async () => {
 		const [a, b] = worlds as [World, World];
 		const text = `snapshot ${newSessionId()}`;

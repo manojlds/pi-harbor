@@ -2,12 +2,18 @@ import { CronExpressionParser } from "cron-parser";
 import type { Pool } from "pg";
 import { CALLS_CHANNEL, INPUT_KIND } from "./host.ts";
 
-/** An input sent again and again: every `everyMs`, or at the times of a five-field `cron` expression. */
+/** An input sent (or an action run) again and again: every `everyMs`, or at the times of a five-field `cron` expression. */
 export type Schedule = {
 	readonly agent: string;
 	/** The session every run goes to. Without it, each run gets a session of its own. */
 	readonly sessionId?: string;
 	readonly content: string;
+	/**
+	 * Run this action of the agent with `content`, which is then JSON text, as its input, instead of sending `content` as an input to the
+	 * model: for scheduled work that is the app's own code. The action gets the run's request ID
+	 * (`schedule:<id>:<due time>`), to key what it does on.
+	 */
+	readonly action?: string;
 } & (
 	| { readonly everyMs: number; readonly cron?: never; readonly timezone?: never }
 	| { readonly cron: string; readonly timezone?: string; readonly everyMs?: never }
@@ -23,6 +29,7 @@ export function nextAfter(schedule: Schedule, after: Date): Date {
 }
 
 export async function setSchedule(pool: Pool, id: string, schedule: Schedule): Promise<void> {
+	if (schedule.action !== undefined) JSON.parse(schedule.content);
 	const spec = JSON.stringify(schedule);
 	// A changed schedule starts over from now; the same one keeps its due time.
 	await pool.query(
@@ -63,7 +70,7 @@ export async function deliverDue(pool: Pool, limit = 50): Promise<number> {
 			await client.query(
 				`INSERT INTO pw_calls (session_id, request_id, kind, input) VALUES ($1, $2, $3, $4)
 				 ON CONFLICT (session_id, request_id) DO NOTHING`,
-				[sessionId, `schedule:${row.id}:${run}`, INPUT_KIND, JSON.stringify(schedule.content)],
+				[sessionId, `schedule:${row.id}:${run}`, schedule.action ?? INPUT_KIND, schedule.action === undefined ? JSON.stringify(schedule.content) : schedule.content],
 			);
 			await client.query("SELECT pg_notify($1, $2)", [CALLS_CHANNEL, sessionId]);
 			await client.query("UPDATE pw_schedules SET next_at = $2 WHERE id = $1", [row.id, nextAfter(schedule, row.now)]);
