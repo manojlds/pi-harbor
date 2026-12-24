@@ -17,6 +17,7 @@
 	"dependencies": {
 		"@earendil-works/chord": "1.11.0",
 		"@earendil-works/pi-ai": "1.11.0",
+		"@earendil-works/pi-codemode": "1.11.0",
 		"@earendil-works/pi-durable": "1.11.0",
 		"@earendil-works/pi-env": "1.11.0",
 		"@earendil-works/pi-schema": "1.11.0",
@@ -37,6 +38,7 @@
 		"./ai/faux": "./src/re/faux.ts",
 		"./schema": "./src/re/schema.ts",
 		"./context": "./src/re/context.ts",
-		"./ai/opencode-go": "./src/re/opencode-go.ts"
+		"./ai/opencode-go": "./src/re/opencode-go.ts",
+		"./codemode": "./src/re/codemode.ts"
 	}
 }
