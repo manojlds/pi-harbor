@@ -4,6 +4,7 @@
 	"private": true,
 	"type": "module",
 	"description": "Pi Durable sessions in one Postgres, driven by any number of servers",
+	"license": "MIT",
 	"engines": {
 		"node": ">=24"
 	},
