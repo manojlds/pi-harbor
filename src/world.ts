@@ -1,0 +1,274 @@
+import { randomUUID } from "node:crypto";
+import pg from "pg";
+import { type Blobs, postgresBlobs } from "./blobs.ts";
+import { type FeedEvent, JournalFeed, type Listener } from "./feed.ts";
+import { type AgentFactory, type Answer, ASK_KIND, CALLS_CHANNEL, DONE_CHANNEL, INPUT_KIND, SessionHost } from "./host.ts";
+import { removeSchedule, type Schedule, setSchedule } from "./schedules.ts";
+import { Notifier } from "./notify.ts";
+import { migrate } from "./storage.ts";
+import type { TranscriptLine } from "./transcript.ts";
+
+export interface WorldOptions {
+	/** The Postgres every server of this world shares. */
+	readonly connectionString: string;
+	/** A label for this server in logs and in `SessionInfo.owner`. */
+	readonly name: string;
+	/** How long a server's claim on a session stands without renewal. A dead server's sessions move after this. Default 10 s. */
+	readonly leaseMs?: number;
+	/** How often this server renews its claims and looks for sessions to take. Default 500 ms. */
+	readonly pollMs?: number;
+	/** How long a session with nothing to do stays open on a server before it is let go. Default 30 s. */
+	readonly idleMs?: number;
+	/** Where immutable files go. Default: the world's own Postgres. */
+	readonly blobs?: Blobs;
+	readonly log?: (event: string, fields: Record<string, unknown>) => void;
+}
+
+export interface SessionInfo {
+	readonly id: string;
+	readonly agent: string;
+	/** The server that holds it, as `<name>:<start id>`, while its claim stands. */
+	readonly owner: string | undefined;
+	/** Whether it has work that can run now. */
+	readonly active: boolean;
+}
+
+/** An action that threw on the server that ran it. */
+export class ActionFailed extends Error {
+	constructor(action: string, message: string) {
+		super(`Action ${action} failed: ${message}`);
+		this.name = "ActionFailed";
+	}
+}
+
+/** No result within the time asked for. The call stays stored and still runs; ask again with the same request ID. */
+export class CallTimeout extends Error {
+	constructor(action: string) {
+		super(`Action ${action} did not finish in time`);
+		this.name = "CallTimeout";
+	}
+}
+
+/** A session, from any server. Holding one costs nothing: it is its id. */
+export interface Session {
+	readonly id: string;
+	/**
+	 * Hand an input to the session's root conversation. Resolves once it is stored; the server that holds the
+	 * session (or claims it now) submits it. A repeat with the same `requestId` is admitted once.
+	 */
+	send(content: string, options?: { requestId?: string }): Promise<void>;
+	/**
+	 * Run one of the agent's actions next to the session's Harness, wherever that is, and wait for its result.
+	 * A repeat with the same `requestId` gets the first call's result.
+	 */
+	call<T = unknown>(action: string, input?: unknown, options?: { requestId?: string; timeoutMs?: number }): Promise<T>;
+	/**
+	 * Hand an input to the session and wait for its answer: how one session's tool asks another session. If the
+	 * session is busy, the input waits its turn. A repeat with the same `requestId` asks once and gets that answer,
+	 * so a tool that is run again after a crash passes an ID of its own call. The wait is this process's (default
+	 * 10 minutes); the ask itself is stored and outlives it.
+	 */
+	ask(content: string, options?: { requestId?: string; timeoutMs?: number }): Promise<Answer>;
+	/** A snapshot of the session, then every change to it, in order. Returns the function that stops it. */
+	follow(listener: Listener): Promise<() => void>;
+	/** The root conversation as stored now. */
+	transcript(): Promise<TranscriptLine[]>;
+	info(): Promise<SessionInfo | undefined>;
+}
+
+/**
+ * This server's part in a world: Pi Durable sessions in one Postgres, run by whichever servers are up. Define the
+ * agents this server can run, `start()`, and use sessions by id; where a session runs is not the caller's concern.
+ */
+export class World {
+	readonly pool: pg.Pool;
+	/** Immutable files every server can read. */
+	readonly blobs: Blobs;
+	/** This process, as sessions name their owner: unique per start. */
+	readonly owner: string;
+	readonly #options: WorldOptions;
+	readonly #agents = new Map<string, AgentFactory>();
+	readonly #notifier: Notifier;
+	readonly #feed: JournalFeed;
+	readonly #waiting = new Map<string, Set<() => void>>();
+	#host: SessionHost | undefined;
+
+	constructor(options: WorldOptions) {
+		this.#options = options;
+		this.owner = `${options.name}:${randomUUID().slice(0, 8)}`;
+		this.pool = new pg.Pool({ connectionString: options.connectionString });
+		this.blobs = options.blobs ?? postgresBlobs(this.pool);
+		this.#notifier = new Notifier(options.connectionString, options.log);
+		this.#feed = new JournalFeed({ pool: this.pool, notifier: this.#notifier });
+		this.#notifier.on(CALLS_CHANNEL, () => this.#host?.kick());
+		this.#notifier.on(DONE_CHANNEL, (id) => this.#wake(id));
+		this.#notifier.onReconnect(() => {
+			this.#host?.kick();
+			for (const id of this.#waiting.keys()) this.#wake(id);
+		});
+	}
+
+	/**
+	 * One kind of session this server can run: its definition, or a function that makes one per session. Define before
+	 * `start()`. A server claims only sessions of its agents.
+	 */
+	defineAgent(name: string, definition: AgentFactory): this {
+		if (this.#host !== undefined) throw new Error("Define agents before start()");
+		this.#agents.set(name, definition);
+		return this;
+	}
+
+	/** Make the tables if needed, and start running sessions and hearing changes. */
+	async start(): Promise<void> {
+		await migrate(this.pool);
+		await this.#notifier.start();
+		this.#feed.start();
+		this.#host = new SessionHost({
+			pool: this.pool,
+			owner: this.owner,
+			agents: this.#agents,
+			leaseMs: this.#options.leaseMs,
+			pollMs: this.#options.pollMs,
+			idleMs: this.#options.idleMs,
+			log: this.#options.log,
+		});
+		this.#host.start();
+	}
+
+	/** Give this server's sessions up, so others continue them at once, and close its connections. */
+	async stop(): Promise<void> {
+		await this.#host?.stop();
+		this.#feed.close();
+		await this.#notifier.close();
+		await this.pool.end();
+	}
+
+	readonly sessions = {
+		/**
+		 * Make a session of `agent`, or get the one with this `id`: making it twice is harmless, so an id derived from
+		 * the caller's own record (a task, a thread) needs no lookup first. Without an id it gets a new one.
+		 */
+		create: async (agent: string, options: { id?: string } = {}): Promise<Session> => {
+			const id = options.id ?? randomUUID();
+			const row = await this.pool.query<{ agent: string }>(
+				`INSERT INTO pw_sessions (session_id, agent) VALUES ($1, $2)
+				 ON CONFLICT (session_id) DO UPDATE SET agent = pw_sessions.agent RETURNING agent`,
+				[id, agent],
+			);
+			if (row.rows[0]?.agent !== agent) throw new Error(`Session ${id} is a ${row.rows[0]?.agent}, not a ${agent}`);
+			return this.sessions.get(id);
+		},
+		get: (id: string): Session => ({
+			id,
+			send: (content, options) => this.#send(id, content, options?.requestId ?? randomUUID()),
+			call: (action, input, options) => {
+				if (action.startsWith("pw.")) throw new Error(`${action} is not an action`);
+				return this.#call(id, action, input, options);
+			},
+			ask: (content, options) => this.#call<Answer>(id, ASK_KIND, content, { timeoutMs: 600_000, ...options }),
+			follow: (listener) => this.#feed.follow(id, listener),
+			transcript: async () => (await this.#feed.snapshot(id)).transcript,
+			info: () => this.#info(id),
+		}),
+	};
+
+	/**
+	 * Inputs sent on a timetable, by whichever server is up when one is due: each due time is delivered once. With
+	 * `sessionId` every run is an input to that one session; without, each run gets a session of its own, named
+	 * `<schedule id>:<due time>`. A due time that passed while no server ran is delivered once, late, not once per
+	 * missed time.
+	 */
+	readonly schedules = {
+		/** Make or change a schedule. Setting the same one again leaves its next due time alone. */
+		set: (id: string, schedule: Schedule): Promise<void> => setSchedule(this.pool, id, schedule),
+		remove: (id: string): Promise<void> => removeSchedule(this.pool, id),
+	};
+
+	async #store(sessionId: string, kind: string, input: unknown, requestId: string): Promise<string> {
+		const stored = await this.pool.query<{ id: string }>(
+			`WITH new AS (
+				INSERT INTO pw_calls (session_id, request_id, kind, input)
+				SELECT $1, $2, $3, $4 WHERE EXISTS (SELECT 1 FROM pw_sessions WHERE session_id = $1)
+				ON CONFLICT (session_id, request_id) DO NOTHING RETURNING id)
+			 SELECT id, pg_notify('${CALLS_CHANNEL}', $1::text) FROM new
+			 UNION ALL SELECT id, NULL FROM pw_calls WHERE session_id = $1 AND request_id = $2`,
+			[sessionId, requestId, kind, JSON.stringify(input ?? null)],
+		);
+		const id = stored.rows[0]?.id;
+		if (id === undefined) throw new Error(`No session ${sessionId}`);
+		this.#host?.kick();
+		return id;
+	}
+
+	async #send(sessionId: string, content: string, requestId: string): Promise<void> {
+		await this.#store(sessionId, INPUT_KIND, content, requestId);
+	}
+
+	async #call<T>(
+		sessionId: string,
+		action: string,
+		input: unknown,
+		options: { requestId?: string; timeoutMs?: number } = {},
+	): Promise<T> {
+		const id = await this.#store(sessionId, action, input, options.requestId ?? randomUUID());
+		const deadline = Date.now() + (options.timeoutMs ?? 30_000);
+		for (;;) {
+			// Asked for before waiting, so a result announced in between is not missed.
+			const announced = this.#announced(id);
+			const row = await this.pool.query<{ status: string; result: string | null }>(
+				"SELECT status, result FROM pw_calls WHERE id = $1",
+				[id],
+			);
+			const call = row.rows[0];
+			if (call === undefined) throw new Error(`Call ${id} is gone`);
+			if (call.status === "done") return JSON.parse(call.result ?? "null") as T;
+			if (call.status === "failed") throw new ActionFailed(action, JSON.parse(call.result ?? '""') as string);
+			const left = deadline - Date.now();
+			if (left <= 0) throw new CallTimeout(action);
+			// The announcement, or a look once a second in case it was missed.
+			await announced.within(Math.min(left, 1000));
+		}
+	}
+
+	#announced(id: string) {
+		let resolve!: () => void;
+		const promise = new Promise<void>((done) => {
+			resolve = done;
+		});
+		let waiting = this.#waiting.get(id);
+		if (waiting === undefined) this.#waiting.set(id, (waiting = new Set()));
+		waiting.add(resolve);
+		return {
+			within: async (ms: number) => {
+				const timer = setTimeout(resolve, ms);
+				await promise;
+				clearTimeout(timer);
+				const left = this.#waiting.get(id);
+				left?.delete(resolve);
+				if (left?.size === 0) this.#waiting.delete(id);
+			},
+		};
+	}
+
+	#wake(id: string): void {
+		for (const resolve of this.#waiting.get(id) ?? []) resolve();
+	}
+
+	async #info(id: string): Promise<SessionInfo | undefined> {
+		const row = await this.pool.query<{ agent: string; owner: string | null; live: boolean | null; active: boolean }>(
+			"SELECT agent, owner, lease_until > now() AS live, active FROM pw_sessions WHERE session_id = $1",
+			[id],
+		);
+		const session = row.rows[0];
+		if (session === undefined) return undefined;
+		return {
+			id,
+			agent: session.agent,
+			owner: session.live === true ? (session.owner ?? undefined) : undefined,
+			active: session.active,
+		};
+	}
+}
+
+export const createWorld = (options: WorldOptions): World => new World(options);
+export type { Answer, FeedEvent, Schedule };

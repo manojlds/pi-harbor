@@ -1,0 +1,475 @@
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { AssistantEntry, Harness } from "@earendil-works/pi-durable";
+import type { Conversation, HarnessOptions, Wake } from "@earendil-works/pi-durable";
+import type { Pool } from "pg";
+import { deliverDue } from "./schedules.ts";
+import { EFFECT_KIND, PgJournalStorage } from "./storage.ts";
+import { textOf } from "./transcript.ts";
+
+const context = BACKGROUND_CONTEXT;
+
+/** Announced with a session's id when a call for it was stored. */
+export const CALLS_CHANNEL = "pw_calls";
+/** Announced with a call's id when its action finished. */
+export const DONE_CHANNEL = "pw_done";
+/** The kind of call that `send()` stores: an input to the session's root conversation. */
+export const INPUT_KIND = "pw.input";
+/** The kind of call that `ask()` stores: an input whose answer is the call's result. */
+export const ASK_KIND = "pw.ask";
+
+/** What `ask()` resolves with: the answer's text, or why there is none. */
+export type Answer = { status: "done"; text: string } | { status: "unanswered"; reason: string };
+
+/** What an action gets: the session's Harness on the server that holds it. */
+export interface ActionContext {
+	readonly sessionId: string;
+	readonly harness: Harness;
+	readonly root: Conversation;
+	/** The caller's request ID. An action that is not safe to repeat keys its effect on it. */
+	readonly requestId: string;
+}
+
+/**
+ * Code that runs next to a session's Harness, on whichever server holds the session; other servers reach it with
+ * `session.call()`. It runs at least once: a server that dies after running it and before recording the result
+ * leaves the call to the next owner. Input and result are JSON.
+ */
+export type Action = (context: ActionContext, input: unknown) => unknown | Promise<unknown>;
+
+/** One kind of session: what its Harness is opened with. */
+export interface AgentDefinition {
+	readonly models: HarnessOptions["models"];
+	readonly registry: HarnessOptions["registry"];
+	/** The model the session's root conversation is created with. */
+	readonly model: { readonly provider: string; readonly modelId: string };
+	/** What the session's agent is told, after its extensions' prompt sections. Applied when the session is first opened. */
+	readonly instructions?: string;
+	/** The most model turns one run may take before it ends unanswered. Applied when the session is first opened. */
+	readonly maxTurns?: number;
+	/** Harness settings, such as `progress`: how often a streamed answer is committed, so how finely others see it. */
+	readonly settings?: HarnessOptions["settings"];
+	readonly env?: HarnessOptions["env"];
+	readonly actions?: Readonly<Record<string, Action>>;
+	/**
+	 * Called on the server holding the session when the run of an input sent with `send()` (or by a schedule) has
+	 * ended: answered, or not, with the reason (a failed model request, an abort, a turn limit). For what the app must
+	 * do when work stops without the agent saying so. It runs at least once per input: a server that dies before it
+	 * returns leaves it to the next owner. An error from it is logged and it is not called again.
+	 */
+	readonly onSettled?: (context: ActionContext, outcome: Answer) => void | Promise<void>;
+	/** Called when this server lets the session go or loses it: close what the definition opened for it, such as a sandbox connection. */
+	readonly dispose?: () => void | Promise<void>;
+}
+
+/** The part of a tool's `api` (or an action's `root`) that `transact` commits through. */
+type Committer = {
+	readonly conversationId?: number;
+	readonly id?: number;
+	// biome-ignore lint/suspicious/noExplicitAny: every commit-capable handle of Durable fits
+	commit(change: (tx: any) => unknown, context: typeof BACKGROUND_CONTEXT): Promise<unknown>;
+};
+
+/** What an agent's factory gets: the session it is making the definition for, on this server. */
+export interface HeldSession {
+	readonly id: string;
+	/**
+	 * Change the app's own tables and this session together: `run` writes to Postgres on the connection it gets, and
+	 * its writes land in one transaction with a commit of `through` (a tool's `api`, or an action's `root`); `write`
+	 * adds to that commit. Neither lands without the other, also when this server lost the session meanwhile.
+	 *
+	 * `key` names the effect within the session; one that already landed is not run again (`applied: false`), so a
+	 * tool passes a key of its call, such as `api.callId`. An error from `run` is thrown to the caller and nothing
+	 * changes. The commit records an entry of kind `pw.effect` with the key.
+	 */
+	transact<T>(
+		through: Committer,
+		effect: {
+			key: string;
+			run: (sql: import("pg").PoolClient) => Promise<T>;
+			// biome-ignore lint/suspicious/noExplicitAny: Durable's transaction of that commit
+			write?: (tx: any) => unknown;
+		},
+	): Promise<{ applied: true; value: T } | { applied: false }>;
+}
+
+/** An agent's definition, or a function that makes it for one session: for tools and an `env` that know their session. */
+export type AgentFactory = AgentDefinition | ((session: HeldSession) => AgentDefinition | Promise<AgentDefinition>);
+
+export interface HostOptions {
+	readonly pool: Pool;
+	/** This process as an owner: unique per start, so a restarted server never mistakes old claims for its own. */
+	readonly owner: string;
+	/** The agents this server can run. It claims only their sessions. */
+	readonly agents: ReadonlyMap<string, AgentFactory>;
+	/** How long a claim stands without renewal. A dead server's sessions move after this. Default 10 s. */
+	readonly leaseMs?: number;
+	/** How often this server renews, claims, and looks for calls. Default 500 ms. */
+	readonly pollMs?: number;
+	/** How long a session with nothing to do stays open here before it is let go. Default 30 s. */
+	readonly idleMs?: number;
+	/** At most this many sessions claimed per pass. Default 20. */
+	readonly claimBatch?: number;
+	readonly log?: (event: string, fields: Record<string, unknown>) => void;
+}
+
+type Held = {
+	readonly sessionId: string;
+	readonly agent: AgentDefinition;
+	readonly epoch: number;
+	readonly harness: Harness;
+	readonly root: Conversation;
+	wake: Wake;
+	/** When it last had something to do, on this server's clock. */
+	busyAt: number;
+	/** The writes of its wake state, in order. */
+	writes: Promise<void>;
+	/** Fires at its earliest sleep's end. With `onWake`, the Harness arms no timer of its own. */
+	alarm?: NodeJS.Timeout;
+	/** Its calls, run one at a time in the order they were stored. */
+	calls: Promise<void>;
+	/** The calls queued or running here, by id. */
+	readonly queued: Set<string>;
+	/** The asks admitted here whose answer is awaited. */
+	asks: number;
+	/** The asks admitted here, by call id: pending in the table until answered, and not to be queued again. */
+	readonly admitted: Set<string>;
+};
+
+type CallRow = { id: string; session_id: string; request_id: string; kind: string; input: string };
+
+/**
+ * One server's share of the sessions in a Postgres. Any number of hosts run against one database: each claims the
+ * sessions that have work and no live owner, drives them with a Pi Durable Harness, runs the calls stored for
+ * them, renews its claims, and lets idle sessions go. A host that dies stops renewing, and another one claims its
+ * sessions once the lease ran out.
+ */
+export class SessionHost {
+	readonly owner: string;
+	readonly #options: HostOptions;
+	readonly #leaseMs: number;
+	readonly #pollMs: number;
+	readonly #idleMs: number;
+	readonly #held = new Map<string, Held>();
+	#timer: NodeJS.Timeout | undefined;
+	#pass: Promise<void> | undefined;
+	#again = false;
+	#stopped = false;
+
+	constructor(options: HostOptions) {
+		this.#options = options;
+		this.owner = options.owner;
+		this.#leaseMs = options.leaseMs ?? 10_000;
+		this.#pollMs = options.pollMs ?? 500;
+		this.#idleMs = options.idleMs ?? 30_000;
+	}
+
+	start(): void {
+		this.#timer = setInterval(() => this.kick(), this.#pollMs);
+		this.kick();
+	}
+
+	/** Run a pass now, or another one right after the pass that is running. */
+	kick(): void {
+		if (this.#stopped) return;
+		if (this.#pass !== undefined) {
+			this.#again = true;
+			return;
+		}
+		this.#pass = this.#runPass()
+			.catch((error) => this.#log("pass_failed", { error: String(error) }))
+			.finally(() => {
+				this.#pass = undefined;
+				if (this.#again) {
+					this.#again = false;
+					this.kick();
+				}
+			});
+	}
+
+	/** Close every session held here and give them up, so another server continues them at once. */
+	async stop(): Promise<void> {
+		this.#stopped = true;
+		clearInterval(this.#timer);
+		await this.#pass;
+		for (const held of [...this.#held.values()]) await this.#release(held);
+	}
+
+	/** The sessions this server holds now. */
+	held(): string[] {
+		return [...this.#held.keys()];
+	}
+
+	async #runPass(): Promise<void> {
+		await this.#renew();
+		await this.#claim();
+		await this.#queueCalls();
+		await this.#evictIdle();
+		if ((await deliverDue(this.#options.pool)) > 0) this.kick();
+	}
+
+	/** Extend the claims; a session whose claim is gone (this server was too slow, or someone took it) is dropped. */
+	async #renew(): Promise<void> {
+		if (this.#held.size === 0) return;
+		const renewed = await this.#options.pool.query<{ session_id: string; epoch: string }>(
+			`UPDATE pw_sessions SET lease_until = now() + $2 * interval '1 millisecond'
+			 WHERE owner = $1 AND session_id = ANY($3) RETURNING session_id, epoch`,
+			[this.owner, this.#leaseMs, [...this.#held.keys()]],
+		);
+		const standing = new Map(renewed.rows.map((row) => [row.session_id, Number(row.epoch)]));
+		for (const held of [...this.#held.values()]) {
+			if (standing.get(held.sessionId) === held.epoch) continue;
+			this.#log("lost", { session: held.sessionId });
+			this.#drop(held);
+			await held.harness.close(context).catch(() => {});
+		}
+	}
+
+	/** Claim sessions of this server's agents that have work (a run, a due sleep, a call) and no live owner. */
+	async #claim(): Promise<void> {
+		const claimed = await this.#options.pool.query<{ session_id: string; agent: string; epoch: string }>(
+			`UPDATE pw_sessions s SET owner = $1, epoch = s.epoch + 1, lease_until = now() + $2 * interval '1 millisecond'
+			 WHERE s.session_id IN (
+				SELECT c.session_id FROM pw_sessions c
+				WHERE (c.owner IS NULL OR c.lease_until < now())
+				  AND c.agent = ANY($4)
+				  AND (c.active OR c.wake_at <= now()
+				       OR EXISTS (SELECT 1 FROM pw_calls i WHERE i.session_id = c.session_id AND i.status = 'pending'))
+				ORDER BY c.session_id LIMIT $3 FOR UPDATE SKIP LOCKED)
+			 RETURNING s.session_id, s.agent, s.epoch`,
+			[this.owner, this.#leaseMs, this.#options.claimBatch ?? 20, [...this.#options.agents.keys()]],
+		);
+		await Promise.all(claimed.rows.map((row) => this.#open(row.session_id, row.agent, Number(row.epoch))));
+	}
+
+	async #open(sessionId: string, agentName: string, epoch: number): Promise<void> {
+		try {
+			const factory = this.#options.agents.get(agentName);
+			if (factory === undefined) throw new Error(`Agent ${agentName} is not defined here`);
+			const storage = await PgJournalStorage.open(this.#options.pool, sessionId, { epoch });
+			const session: HeldSession = {
+				id: sessionId,
+				transact: (through, effect) =>
+					storage.transact(effect.key, effect.run, (id) =>
+						through.commit(async (tx) => {
+							await tx.appendEntry(through.conversationId ?? through.id, { kind: EFFECT_KIND, data: { id, key: effect.key } });
+							await effect.write?.(tx);
+						}, context),
+					),
+			};
+			const agent = typeof factory === "function" ? await factory(session) : factory;
+			let held: Held | undefined;
+			let early: Wake | undefined;
+			const harness = await Harness.open(
+				storage,
+				{
+					models: agent.models,
+					registry: agent.registry,
+					settings: agent.settings,
+					env: agent.env,
+					onWake: (wake) => {
+						if (held === undefined) early = wake;
+						else this.#onWake(held, wake);
+					},
+					onReport: (report) => {
+						if (report.kind !== "storage_failed") return;
+						// Fenced or the database failed: this view of the session is over. Whoever holds the claim continues.
+						this.#log("storage_failed", { session: sessionId, error: String(report.error) });
+						if (held !== undefined) this.#drop(held);
+					},
+				},
+				context,
+			);
+			const root = await harness.root(context, { agent: { model: agent.model, instructions: agent.instructions, maxTurns: agent.maxTurns } });
+			held = {
+				sessionId,
+				agent,
+				epoch,
+				harness,
+				root,
+				wake: early ?? harness.wake(),
+				busyAt: Date.now(),
+				writes: Promise.resolve(),
+				calls: Promise.resolve(),
+				queued: new Set(),
+				asks: 0,
+				admitted: new Set(),
+			};
+			this.#held.set(sessionId, held);
+			this.#onWake(held, harness.wake());
+			harness.resume(); // work a dead server left, and due sleeps
+			this.#log("claimed", { session: sessionId, epoch, seq: storage.lastSeq });
+		} catch (error) {
+			// The claim stays until its lease runs out; then anyone, this server included, tries again.
+			this.#log("open_failed", { session: sessionId, error: String(error) });
+		}
+	}
+
+	/** Forget a session here, if `held` is still how this server holds it. */
+	#drop(held: Held): void {
+		clearTimeout(held.alarm);
+		if (this.#held.get(held.sessionId) !== held) return;
+		this.#held.delete(held.sessionId);
+		void Promise.resolve()
+			.then(() => held.agent.dispose?.())
+			.catch((error) => this.#log("dispose_failed", { session: held.sessionId, error: String(error) }));
+	}
+
+	/** Keep the session's row saying whether it has work and when it next wakes: what other servers claim by. */
+	#onWake(held: Held, wake: Wake): void {
+		held.wake = wake;
+		if (wake.active) held.busyAt = Date.now();
+		clearTimeout(held.alarm);
+		held.alarm = undefined;
+		if (wake.at !== undefined && this.#held.get(held.sessionId) === held) {
+			held.alarm = setTimeout(() => {
+				if (this.#held.get(held.sessionId) !== held) return;
+				held.busyAt = Date.now();
+				held.harness.resume();
+			}, Math.max(0, wake.at - Date.now()));
+		}
+		held.writes = held.writes
+			.then(() =>
+				this.#options.pool.query(
+					`UPDATE pw_sessions SET active = $3, wake_at = to_timestamp($4::double precision / 1000)
+					 WHERE session_id = $1 AND epoch = $2`,
+					[held.sessionId, held.epoch, wake.active, wake.at ?? null],
+				),
+			)
+			.then(
+				() => {},
+				(error) => this.#log("wake_write_failed", { session: held.sessionId, error: String(error) }),
+			);
+	}
+
+	/** Queue the calls stored for the sessions held here, oldest first, each session's on its own line. */
+	async #queueCalls(): Promise<void> {
+		if (this.#held.size === 0) return;
+		const waiting = await this.#options.pool.query<CallRow>(
+			`SELECT id, session_id, request_id, kind, input FROM pw_calls
+			 WHERE session_id = ANY($1) AND status = 'pending' ORDER BY id`,
+			[[...this.#held.keys()]],
+		);
+		for (const row of waiting.rows) {
+			const held = this.#held.get(row.session_id);
+			if (held === undefined || held.queued.has(row.id) || held.admitted.has(row.id)) continue;
+			held.queued.add(row.id);
+			held.busyAt = Date.now();
+			held.calls = held.calls.then(() => this.#run(held, row)).finally(() => held.queued.delete(row.id));
+		}
+	}
+
+	async #run(held: Held, call: CallRow): Promise<void> {
+		const pool = this.#options.pool;
+		if (this.#held.get(held.sessionId) !== held) return;
+		try {
+			// Marked active first: a server that dies right after starting work leaves a row others claim by.
+			held.busyAt = Date.now();
+			await pool.query("UPDATE pw_sessions SET active = true WHERE session_id = $1 AND epoch = $2", [
+				held.sessionId,
+				held.epoch,
+			]);
+			const input: unknown = JSON.parse(call.input);
+			if (call.kind === INPUT_KIND && held.agent.onSettled === undefined) {
+				await held.root.submit({ type: "input", content: input as string, requestId: call.request_id }, context);
+				// Removed only once admitted: after a crash in between, the request ID makes the second submit a no-op.
+				await pool.query("DELETE FROM pw_calls WHERE id = $1", [call.id]);
+				return;
+			}
+			if (call.kind === INPUT_KIND || call.kind === ASK_KIND) {
+				// Admitted here, settled whenever the run ends: the session's other calls do not wait for it. After a
+				// crash the next owner comes by again, finds the same submission by its request ID, and waits in turn.
+				const ask = call.kind === ASK_KIND;
+				const submission = await held.root.submit(
+					ask
+						? { type: "input", content: input as string, requestId: call.request_id, whenBusy: "followUp" }
+						: { type: "input", content: input as string, requestId: call.request_id },
+					context,
+				);
+				held.asks++;
+				held.admitted.add(call.id);
+				void submission
+					.wait(context)
+					.then(async (settled): Promise<Answer> => {
+						if (settled.status !== "done" || settled.type !== "input") {
+							return { status: "unanswered", reason: settled.status === "done" ? "not an input" : settled.reason };
+						}
+						const answer = await held.root.commit((tx) => tx.entry(AssistantEntry, settled.answer), context);
+						return { status: "done", text: (answer?.model ?? []).map((message) => textOf(message.content)).join("") };
+					})
+					.then(
+						async (answer) => {
+							if (ask) return this.#settle(call.id, "done", answer);
+							try {
+								await held.agent.onSettled?.(
+									{ sessionId: held.sessionId, harness: held.harness, root: held.root, requestId: call.request_id },
+									answer,
+								);
+							} catch (error) {
+								this.#log("on_settled_failed", { session: held.sessionId, error: String(error) });
+							}
+							await pool.query("DELETE FROM pw_calls WHERE id = $1", [call.id]);
+						},
+						// The Harness closed or failed under the wait: the call stays for the next owner.
+						() => {},
+					)
+					.finally(() => {
+						held.asks--;
+						held.busyAt = Date.now();
+					});
+				return;
+			}
+			const action = held.agent.actions?.[call.kind];
+			if (action === undefined) throw new Error(`Unknown action ${call.kind}`);
+			const result = await action(
+				{ sessionId: held.sessionId, harness: held.harness, root: held.root, requestId: call.request_id },
+				input,
+			);
+			await this.#settle(call.id, "done", result ?? null);
+		} catch (error) {
+			// A session lost meanwhile failed for that reason: the call stays pending for whoever holds it now.
+			if (this.#held.get(held.sessionId) !== held) return;
+			this.#log("call_failed", { session: held.sessionId, kind: call.kind, error: String(error) });
+			if (call.kind !== INPUT_KIND && call.kind !== ASK_KIND) await this.#settle(call.id, "failed", String((error as Error).message ?? error));
+		} finally {
+			held.busyAt = Date.now();
+		}
+	}
+
+	async #settle(id: string, status: "done" | "failed", result: unknown): Promise<void> {
+		await this.#options.pool
+			.query(
+				`WITH settled AS (UPDATE pw_calls SET status = $2, result = $3 WHERE id = $1 AND status = 'pending' RETURNING id)
+				 SELECT pg_notify('${DONE_CHANNEL}', id::text) FROM settled`,
+				[id, status, JSON.stringify(result)],
+			)
+			.catch((error) => this.#log("settle_failed", { call: id, error: String(error) }));
+	}
+
+	/** Let go of sessions that had nothing to do for `idleMs`: their memory is freed, and a sleep's wake time stays. */
+	async #evictIdle(): Promise<void> {
+		const now = Date.now();
+		for (const held of [...this.#held.values()]) {
+			if (held.wake.active || held.queued.size > 0 || held.asks > 0 || now - held.busyAt < this.#idleMs) continue;
+			await this.#release(held);
+		}
+	}
+
+	async #release(held: Held): Promise<void> {
+		this.#drop(held);
+		await held.calls.catch(() => {});
+		await held.harness.close(context).catch(() => {});
+		await held.writes;
+		await this.#options.pool
+			.query("UPDATE pw_sessions SET owner = NULL, lease_until = NULL WHERE session_id = $1 AND owner = $2 AND epoch = $3", [
+				held.sessionId,
+				this.owner,
+				held.epoch,
+			])
+			.catch(() => {});
+		this.#log("released", { session: held.sessionId });
+	}
+
+	#log(event: string, fields: Record<string, unknown>): void {
+		this.#options.log?.(event, { host: this.owner, ...fields });
+	}
+}

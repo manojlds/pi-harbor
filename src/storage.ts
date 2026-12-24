@@ -1,0 +1,306 @@
+import type { Context } from "@earendil-works/chord/context";
+import { MemoryStorage } from "@earendil-works/pi-durable";
+import type { CommitResult, Seq, Storage, StorageWrite } from "@earendil-works/pi-durable";
+import { randomUUID } from "node:crypto";
+import type { Pool, PoolClient } from "pg";
+import { BLOBS_SCHEMA } from "./blobs.ts";
+
+/**
+ * Another process committed to this session after this one opened it. Nothing of the refused commit is stored, and the
+ * storage refuses everything from here on: the session belongs to the other process. Open it again to continue.
+ */
+export class StorageFenced extends Error {
+	readonly sessionId: string;
+	constructor(sessionId: string) {
+		super(`Session ${sessionId} was taken over by another writer`);
+		this.name = "StorageFenced";
+		this.sessionId = sessionId;
+	}
+}
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS pw_journal (
+	session_id text NOT NULL,
+	seq bigint NOT NULL,
+	writes text NOT NULL,
+	at timestamptz NOT NULL DEFAULT now(),
+	PRIMARY KEY (session_id, seq)
+);
+CREATE TABLE IF NOT EXISTS pw_sessions (
+	session_id text PRIMARY KEY,
+	agent text NOT NULL,
+	owner text,
+	epoch bigint NOT NULL DEFAULT 0,
+	lease_until timestamptz,
+	active boolean NOT NULL DEFAULT false,
+	wake_at timestamptz
+);
+CREATE TABLE IF NOT EXISTS pw_calls (
+	id bigserial PRIMARY KEY,
+	session_id text NOT NULL,
+	request_id text NOT NULL,
+	kind text NOT NULL,
+	input text NOT NULL,
+	status text NOT NULL DEFAULT 'pending',
+	result text,
+	UNIQUE (session_id, request_id)
+);
+CREATE TABLE IF NOT EXISTS pw_effects (
+	session_id text NOT NULL,
+	key text NOT NULL,
+	at timestamptz NOT NULL DEFAULT now(),
+	PRIMARY KEY (session_id, key)
+);
+CREATE TABLE IF NOT EXISTS pw_schedules (
+	id text PRIMARY KEY,
+	spec text NOT NULL,
+	next_at timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pw_schedules_due ON pw_schedules (next_at);
+CREATE INDEX IF NOT EXISTS pw_calls_pending ON pw_calls (session_id, id) WHERE status = 'pending';
+`;
+
+/** The kind of the entry that ties a Session commit to an effect's transaction (`PgJournalStorage.transact`). */
+export const EFFECT_KIND = "pw.effect";
+type Effect = { readonly client: PoolClient; committed: boolean };
+
+/** Create the tables. Safe to run again, and from several servers at once. */
+export async function migrate(pool: Pool): Promise<void> {
+	const client = await pool.connect();
+	try {
+		await client.query("BEGIN");
+		await client.query("SELECT pg_advisory_xact_lock(7274001)");
+		await client.query(SCHEMA + BLOBS_SCHEMA);
+		await client.query("COMMIT");
+	} catch (error) {
+		await client.query("ROLLBACK").catch(() => {});
+		throw error;
+	} finally {
+		client.release();
+	}
+}
+
+const REPLAY_PAGE = 500;
+const UNIQUE_VIOLATION = "23505";
+/** The channel a commit is announced on, as `<session id>:<newest seq>`: what `JournalFeed` listens to. */
+export const JOURNAL_CHANNEL = "pw_journal";
+const ROWS = "SELECT $1, u.seq, u.writes FROM unnest($2::bigint[], $3::text[]) AS u(seq, writes)";
+const STORED = `SELECT count(*)::int AS stored, pg_notify('${JOURNAL_CHANNEL}', $1::text || ':' || coalesce(max(seq), 0)) FROM ins`;
+const INSERT = `
+WITH ins AS (INSERT INTO pw_journal (session_id, seq, writes) ${ROWS} RETURNING seq)
+${STORED}`;
+/**
+ * The same, only while the claim stands. The row lock orders it against a new claim: either this commit lands first
+ * and the claimant's replay reads it, or the claim does and nothing is inserted.
+ */
+const INSERT_HELD = `
+WITH held AS (SELECT 1 FROM pw_sessions WHERE session_id = $1 AND epoch = $4 FOR SHARE),
+ins AS (INSERT INTO pw_journal (session_id, seq, writes) ${ROWS} WHERE EXISTS (SELECT 1 FROM held) RETURNING seq)
+${STORED}`;
+
+/**
+ * One Pi Durable session in Postgres: an append-only journal of its commits, one row each, keyed by
+ * `(session_id, seq)`.
+ *
+ * Reads are served by Durable's own `MemoryStorage`, rebuilt on open by replaying the journal, so sequences and IDs
+ * come out the same in every process. A commit is checked and applied in memory, then written; reads wait for the
+ * write, so nothing is visible before it is durable.
+ *
+ * One writer at a time, enforced twice. The primary key refuses a process that commits at a seq another process
+ * already wrote. With `epoch`, the claim on the session's `pw_sessions` row this storage was opened under, a commit is
+ * also refused once someone claimed the session again, even before they wrote anything. Both reject with
+ * `StorageFenced`.
+ */
+export class PgJournalStorage implements Storage {
+	readonly sessionId: string;
+	readonly #pool: Pool;
+	readonly #memory: MemoryStorage;
+	/** Settles when the commit in flight has been written or has failed. */
+	#writing: Promise<void> = Promise.resolve();
+	#dead: Error | undefined;
+	#lastSeq: number;
+	readonly #epoch: number | undefined;
+	/** The effects whose app writes wait, each in its own open transaction, for their commit. */
+	readonly #effects = new Map<string, Effect>();
+
+	private constructor(pool: Pool, sessionId: string, memory: MemoryStorage, lastSeq: number, epoch?: number) {
+		this.#epoch = epoch;
+		this.#pool = pool;
+		this.sessionId = sessionId;
+		this.#memory = memory;
+		this.#lastSeq = lastSeq;
+	}
+
+	/**
+	 * Open `sessionId` at its newest commit. A session nobody wrote yet opens empty. Claim the session first and pass
+	 * the claim's `epoch`: the journal is read after the claim, so it holds everything the last owner got in.
+	 */
+	static async open(pool: Pool, sessionId: string, options: { epoch?: number } = {}): Promise<PgJournalStorage> {
+		const memory = new MemoryStorage();
+		let last = 0;
+		for (;;) {
+			const page = await pool.query<{ seq: string; writes: string }>(
+				"SELECT seq, writes FROM pw_journal WHERE session_id = $1 AND seq > $2 ORDER BY seq LIMIT $3",
+				[sessionId, last, REPLAY_PAGE],
+			);
+			for (const row of page.rows) {
+				const seq = Number(row.seq);
+				memory.prepareCommit(JSON.parse(row.writes) as StorageWrite[], seq as Seq).apply();
+				last = seq;
+			}
+			if (page.rows.length < REPLAY_PAGE) break;
+		}
+		return new PgJournalStorage(pool, sessionId, memory, last, options.epoch);
+	}
+
+	/** The seq of the newest commit this storage holds, 0 for none. */
+	get lastSeq(): number {
+		return this.#lastSeq;
+	}
+
+	async commit(
+		batches: readonly (readonly StorageWrite[])[],
+		receive: (index: number, seq: Seq) => void,
+		context: Context,
+	): Promise<CommitResult> {
+		await this.#settled();
+		let written!: () => void;
+		this.#writing = new Promise<void>((resolve) => {
+			written = resolve;
+		});
+		try {
+			// Serialized before memory sees them: memory keeps its own detached copies.
+			const texts = batches.map((writes) => JSON.stringify(writes));
+			const seqs: Seq[] = [];
+			const result = await this.#memory.commit(batches, (index, seq) => (seqs[index] = seq), context);
+			if (seqs.length > 0) {
+				let durable = 0;
+				try {
+					// Runs of plain batches go in one statement each. A batch that carries an effect goes in the effect's own
+					// transaction, which holds the app's writes, and commits it: both land or neither.
+					while (durable < seqs.length) {
+						const effect = this.#effectOf(batches[durable] as readonly StorageWrite[]);
+						let end = durable + 1;
+						if (effect === undefined) {
+							while (end < seqs.length && this.#effectOf(batches[end] as readonly StorageWrite[]) === undefined) end++;
+						}
+						const values = [this.sessionId, seqs.slice(durable, end), texts.slice(durable, end)];
+						const target = effect?.client ?? this.#pool;
+						const inserted =
+							this.#epoch === undefined
+								? await target.query<{ stored: number }>(INSERT, values)
+								: await target.query<{ stored: number }>(INSERT_HELD, [...values, this.#epoch]);
+						if (inserted.rows[0]?.stored !== end - durable) throw new StorageFenced(this.sessionId);
+						if (effect !== undefined) {
+							await effect.client.query("COMMIT");
+							effect.committed = true;
+						}
+						durable = end;
+					}
+				} catch (error) {
+					// Memory is ahead of the journal now, so this storage is over either way. What did get in stands.
+					this.#dead =
+						(error as { code?: string }).code === UNIQUE_VIOLATION
+							? new StorageFenced(this.sessionId)
+							: (error as Error);
+					if (durable > 0) this.#lastSeq = seqs[durable - 1] as number;
+					for (let index = 0; index < durable; index++) receive(index, seqs[index] as Seq);
+					throw this.#dead;
+				}
+				this.#lastSeq = seqs[seqs.length - 1] as number;
+				for (const [index, seq] of seqs.entries()) receive(index, seq);
+			}
+			return result;
+		} finally {
+			written();
+		}
+	}
+
+	#effectOf(writes: readonly StorageWrite[]): Effect | undefined {
+		if (this.#effects.size === 0) return undefined;
+		for (const write of writes) {
+			if (write.type !== "entry" || write.value.kind !== EFFECT_KIND) continue;
+			const effect = this.#effects.get((write.value.data as { id?: string } | undefined)?.id ?? "");
+			if (effect !== undefined) return effect;
+		}
+		return undefined;
+	}
+
+	/**
+	 * Change the app's own tables and this session in one Postgres transaction: `run` makes the app's writes on the
+	 * connection it is given, then `commit` makes a Session commit that appends an entry of kind `EFFECT_KIND` with
+	 * `data.id` set to the id it is given, and that commit's journal row goes into the same transaction. Both land or
+	 * neither does, also when this server was fenced meanwhile: its app writes are rolled back with its commit.
+	 *
+	 * `key` names the effect within the session. One that already landed is not run again: the result is
+	 * `{ applied: false }`, so a tool that is run again after a crash passes a key of its own call. An error from
+	 * `run` rolls back and is the caller's; the session is untouched.
+	 */
+	async transact<T>(
+		key: string,
+		run: (sql: PoolClient) => Promise<T>,
+		commit: (effectId: string) => Promise<unknown>,
+	): Promise<{ applied: true; value: T } | { applied: false }> {
+		if (this.#dead !== undefined) throw this.#dead;
+		const client = await this.#pool.connect();
+		const id = randomUUID();
+		const effect: Effect = { client, committed: false };
+		try {
+			await client.query("BEGIN");
+			const fresh = await client.query(
+				"INSERT INTO pw_effects (session_id, key) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING 1",
+				[this.sessionId, key],
+			);
+			if (fresh.rowCount === 0) {
+				await client.query("ROLLBACK");
+				return { applied: false };
+			}
+			const value = await run(client);
+			this.#effects.set(id, effect);
+			await commit(id);
+			if (!effect.committed) throw new Error(`The commit of effect ${key} did not append its ${EFFECT_KIND} entry`);
+			return { applied: true, value };
+		} catch (error) {
+			if (!effect.committed) await client.query("ROLLBACK").catch(() => {});
+			throw error;
+		} finally {
+			this.#effects.delete(id);
+			client.release();
+		}
+	}
+
+	/** Reads and the next commit wait for the commit in flight, and fail once a write failed. */
+	async #settled(): Promise<MemoryStorage> {
+		await this.#writing;
+		if (this.#dead !== undefined) throw this.#dead;
+		return this.#memory;
+	}
+
+	async mintId<I>(): Promise<I> {
+		return (await this.#settled()).mintId() as Promise<I>;
+	}
+
+	conversation: Storage["conversation"] = async (...args) => (await this.#settled()).conversation(...args);
+	scanConversations: Storage["scanConversations"] = async (...args) =>
+		(await this.#settled()).scanConversations(...args);
+	entry: Storage["entry"] = async (...args: unknown[]) =>
+		((await this.#settled()).entry as (...args: unknown[]) => ReturnType<Storage["entry"]>)(...args);
+	findLatestHeadMarker: Storage["findLatestHeadMarker"] = async (...args) =>
+		(await this.#settled()).findLatestHeadMarker(...args);
+	scanEntries: Storage["scanEntries"] = async (...args) => (await this.#settled()).scanEntries(...args);
+	task: Storage["task"] = async (...args) => (await this.#settled()).task(...args);
+	scanTasks: Storage["scanTasks"] = async (...args) => (await this.#settled()).scanTasks(...args);
+	submission: Storage["submission"] = async (...args) => (await this.#settled()).submission(...args);
+	scanSubmissions: Storage["scanSubmissions"] = async (...args) => (await this.#settled()).scanSubmissions(...args);
+	submissionByRequest: Storage["submissionByRequest"] = async (...args) =>
+		(await this.#settled()).submissionByRequest(...args);
+	findDocument: Storage["findDocument"] = async (...args) => (await this.#settled()).findDocument(...args);
+	document: Storage["document"] = async (...args) => (await this.#settled()).document(...args);
+	scanDocuments: Storage["scanDocuments"] = async (...args) => (await this.#settled()).scanDocuments(...args);
+
+	/** Closes this view of the session. The pool is the caller's. */
+	async close(context: Context): Promise<void> {
+		await this.#writing;
+		await this.#memory.close(context);
+	}
+}

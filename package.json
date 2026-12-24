@@ -1,0 +1,41 @@
+{
+	"name": "pi-world",
+	"version": "0.0.0",
+	"private": true,
+	"type": "module",
+	"description": "Pi Durable sessions in one Postgres, driven by any number of servers",
+	"engines": {
+		"node": ">=24"
+	},
+	"scripts": {
+		"db:up": "docker compose up -d --wait",
+		"db:down": "docker compose down",
+		"check": "tsc -p .",
+		"test": "vitest run"
+	},
+	"dependencies": {
+		"@earendil-works/chord": "1.11.0",
+		"@earendil-works/pi-ai": "1.11.0",
+		"@earendil-works/pi-durable": "1.11.0",
+		"@earendil-works/pi-env": "1.11.0",
+		"@earendil-works/pi-schema": "1.11.0",
+		"cron-parser": "^5.11.0",
+		"pg": "^8.13.0"
+	},
+	"devDependencies": {
+		"@types/node": "^24.0.0",
+		"@types/pg": "^8.11.0",
+		"typescript": "^5.9.0",
+		"vitest": "^3.2.0"
+	},
+	"exports": {
+		".": "./src/index.ts",
+		"./durable": "./src/re/durable.ts",
+		"./durable/tools": "./src/re/tools.ts",
+		"./ai/models": "./src/re/models.ts",
+		"./ai/faux": "./src/re/faux.ts",
+		"./schema": "./src/re/schema.ts",
+		"./context": "./src/re/context.ts",
+		"./ai/opencode-go": "./src/re/opencode-go.ts"
+	}
+}

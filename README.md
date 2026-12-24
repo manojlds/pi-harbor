@@ -1,0 +1,155 @@
+# pi-world
+
+A library for running [Pi Durable](https://github.com/earendil-works/pi/tree/main/packages/durable) agents as
+sessions in one Postgres, on any number of servers. A session is one piece of agent work (a thread, a task
+attempt); whichever server is up runs it, and another continues it if that server dies. Experimental: a spike that
+grew an API.
+
+```ts
+import { createWorld } from "pi-world";
+
+const world = createWorld({ connectionString, name: "server-1" });
+world.defineAgent("extractor", { models, registry, model, actions: { summary: ({ root }) => ... } });
+await world.start();
+
+const session = await world.sessions.create("extractor", { id: taskId }); // making it twice is harmless
+await session.send("extract the rates", { requestId });                    // from any server
+const summary = await session.call("summary");                             // runs where the session is
+const stop = await session.follow((event) => ...);                         // snapshot, then every change
+const answer = await session.ask("is source 12 in force?", { requestId }); // input and its answer, e.g. from a tool
+await world.schedules.set("daily", { agent: "extractor", content: "refresh", cron: "0 6 * * *" });
+
+// A working folder that follows the session, and files every server can read.
+const sandboxes = dockerSandboxes({ image: "debian:stable-slim" });
+world.defineAgent("coder", (session) => {
+	const sandbox = sandboxes.open(session.id);
+	return { models, registry, model, env: () => sandbox.env(), dispose: () => sandbox.close() };
+});
+const ref = await world.blobs.put(pdfBytes, { contentType: "application/pdf" }); // { key: "sha256:...", size }
+
+// The app's own tables and the session, changed in one transaction, from inside a tool.
+world.defineAgent("worker", (session) => ({
+	...,
+	registry: registryWith(defineTool({
+		name: "finish", ...,
+		execute: async (args, api) => {
+			await session.transact(api, {
+				key: `finish:${api.callId}`, // a rerun after a crash finds it landed and does not repeat it
+				run: (sql) => sql.query("UPDATE cards SET status = 'done' WHERE id = $1", [args.card]),
+			});
+			...
+		},
+	})),
+}));
+```
+
+The example and the tests use a scripted model (pi-ai's faux provider), so nothing here makes a paid call.
+
+## Run
+
+```sh
+pnpm install --ignore-scripts
+pnpm run db:up                         # a throwaway Postgres on 127.0.0.1:55450, data in memory
+pnpm test
+
+PORT=4001 NAME=a node example/server.ts &  # as many servers as you like
+PORT=4002 NAME=b node example/server.ts &
+curl -X POST localhost:4001/sessions/s1/messages -d '{"content":"wait 20","requestId":"r1"}'
+curl localhost:4002/sessions/s1        # transcript and owner, from any server
+curl -N localhost:4002/sessions/s1/stream   # the same live, as server-sent events
+curl -X POST localhost:4002/sessions/s1/actions/note -d '{"input":{"text":"hi"},"requestId":"n1"}'
+
+node bench/open.ts 1000 10000 50000    # how long a session takes to open, by journal length
+```
+
+`TOKENS_PER_SECOND=40 PROGRESS_MS=100` on a server makes the scripted model stream (`say 150`) and commits its
+partial answer every 100 ms, which is how finely a stream shows it (Durable's default is 1 s).
+
+## How it works
+
+- **`src/storage.ts`** `PgJournalStorage`: a Pi Durable `Storage` for one session. Each commit is one row of
+  `pw_journal (session_id, seq, writes)`. Reads come from Durable's own `MemoryStorage`, rebuilt on open by replaying
+  the journal (the design of Vercel's `durable-harness`). One writer at a time is enforced: by the primary key, and
+  by the epoch of the claim the storage was opened under. A refused commit throws `StorageFenced`, which fails that
+  Harness.
+- **`src/world.ts`** `World`: the API above. `send` and `call` store a row in `pw_calls` and announce it; `call`
+  waits for the result's announcement.
+- **Effects** (`session.transact`, `PgJournalStorage.transact`): the app's writes run in a transaction that is
+  left open; the Session commit that follows carries a `pw.effect` entry, and the storage puts that commit's
+  journal row into the same transaction and commits it. `pw_effects` remembers each key.
+- **`src/sandbox.ts`** `dockerSandboxes`: one Docker container per session, made at its first tool call and kept
+  across turns and servers. Tools reach it through `@earendil-works/pi-env`'s daemon, started with `docker exec`,
+  as a Pi Durable `ExecutionEnv`. `Sandboxes` is the interface another sandbox service would implement.
+- **`src/blobs.ts`** `postgresBlobs`: immutable, content-addressed files in the world's Postgres, behind the
+  `Blobs` interface an object store would implement.
+- **`src/schedules.ts`**: due schedules are turned into inputs in one transaction with their rows locked, so each
+  due time is delivered once whichever servers look.
+- **`src/host.ts`** `SessionHost`: one per server. Every `pollMs` it renews its claims in `pw_sessions`, claims
+  sessions of its agents that have work (a run, a due sleep, a call) and no live owner, runs the calls stored for
+  the sessions it holds, and lets idle sessions go. A server that dies stops renewing; another claims its sessions
+  after `leaseMs`. Actions run at least once.
+- **`src/feed.ts`** `JournalFeed`: live sessions for a server's clients, whichever server runs them. Every commit
+  is announced with `NOTIFY`; the feed keeps a copy of each followed session, built from the journal alone, and
+  sends a snapshot and then one event per commit (new entries, and the `pi.live` document: the answer being
+  generated, the running tools).
+- **`example/server.ts`**: an HTTP server on the API. **`example/agent.ts`**: the scripted model, a slow `wait`
+  tool, and two actions.
+
+## What the tests show (pi-durable 1.11.0, Postgres 17)
+
+- The storage passes Pi Durable's storage conformance suite (32 cases).
+- A session reopens as it was left; the second of two writers is refused; an old owner is refused once the session
+  is claimed again, even before the new owner wrote.
+- Two server processes: `kill -9` of the one running a 20-tick tool call after tick 4. The other continues from
+  tick 5 about one lease later, unprompted, and every tick is in the transcript exactly once.
+- An input posted to the server that does not hold a session is answered by the one that does; a repeated
+  `requestId` is admitted once.
+- An action called on either server runs on the one that holds the session; a repeated `requestId` gets the first
+  result without running again; a throwing or unknown action fails the call, not the session.
+- A client streaming from one server watches an answer generated on the other. That server is killed mid-answer:
+  the same stream goes on, shows the interrupted answer kept as an entry, the second attempt from its start, and the
+  whole answer. A client connecting afterwards starts from the full transcript.
+- Open cost (`bench/open.ts`, 1 KB commits): 10,000 commits open in about 90 ms, 50,000 in about 340 ms. Snapshots
+  were not needed for that.
+- A tool in one session asks another session and gets its answer; a repeat with the same `requestId` gets that
+  answer without a second input.
+- Schedules with two servers looking: each due time makes one input, to one session or to a new session per run;
+  setting an unchanged schedule again keeps its due time; a removed one stops.
+- Durable's own `bash` tool in a sandbox: a file written under one server is read and appended to under the next
+  server, and another session's sandbox does not have it.
+- A blob put through one server is read through the other; the same bytes get the same key.
+- Effects: a tool moves a row of an app table and its session records it, together; the same key again is not run
+  again; a failing app write changes nothing and the session goes on; a server that lost the session has its app
+  write rolled back with its refused commit.
+
+## When a run ends
+
+`onSettled(context, outcome)` on an agent's definition is called on the server holding the session when the run of
+an input sent with `send()` (or by a schedule) has ended: `{ status: "done", text }`, or
+`{ status: "unanswered", reason }` for a failed model request, an abort or a turn limit (`maxTurns` on the
+definition). It is for what the app must do when work stops without the agent saying so, and runs at least once: the
+input's row stays in `pw_calls` until it has returned, so a server that dies first leaves it to the next owner. A
+transcript line of a failed model request ends in `[failed: <the provider's message>]`.
+
+## Not covered
+
+- **Memory:** a session's whole history is in memory while a server holds or follows it.
+- **Stream granularity:** a stream shows what is committed, so partial text arrives in steps of the progress
+  interval, not token by token, and each step carries the whole `pi.live` document.
+- **Idle sessions with a sleep:** letting an idle session go and claiming it again when its sleep is due is written
+  but has no test.
+- **Effects** hold a database connection and the rows they touched from `run` until the commit, so `run` should
+  be short; a second effect in a session waits for the pool like any query. Only Postgres writes are covered:
+  a tool's call to another service is still at-least-once.
+- **Sandboxes:** every server must reach the same Docker daemon, so this is one machine's worth; nothing removes a
+  finished session's container but `destroy()`; a lost daemon connection is not reopened; no resource limits
+  unless given as `runArgs`. A command running when its server died is gone (its files are not).
+- **Blobs** are whole values in Postgres: no streaming, no size limit enforced, nothing collects unused ones.
+- **Takeover latency:** a dead server's sessions are found by polling, one lease after it died.
+- **A server that stalls** (rather than dies) past its lease keeps running a tool until its next commit is refused,
+  so a tool's side effects can happen on two servers. Durable's replay policy for tools applies as after a crash.
+- **Long asks** are waited for in the asking server's memory (the ask itself is stored): a rerun after a crash
+  finds it by request ID, but the asking tool holds its turn meanwhile instead of sleeping durably.
+- **Cron expressions** are parsed by `cron-parser`; only `everyMs` is tested.
+- **Old calls:** finished action calls stay in `pw_calls`; nothing removes them yet.
+- Real model calls, auth, load, schema migrations, upgrades under running sessions.
