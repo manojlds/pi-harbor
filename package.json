@@ -39,6 +39,7 @@
 		"./schema": "./src/re/schema.ts",
 		"./context": "./src/re/context.ts",
 		"./ai/opencode-go": "./src/re/opencode-go.ts",
-		"./codemode": "./src/re/codemode.ts"
+		"./codemode": "./src/re/codemode.ts",
+		"./durable/codemode": "./src/re/durable-codemode.ts"
 	}
 }
