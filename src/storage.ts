@@ -80,6 +80,20 @@ export async function migrate(pool: Pool): Promise<void> {
 	}
 }
 
+/**
+ * Take a session for one process that runs it by itself, outside a `SessionHost`: an app whose whole Harness is one
+ * session. Returns the claim's epoch, to open the storage under. Whoever held the session before is refused at its
+ * next commit, so a second copy of the app started by mistake stops the first instead of writing beside it.
+ */
+export async function claimSession(pool: Pool, sessionId: string, agent: string, owner: string): Promise<number> {
+	const claimed = await pool.query<{ epoch: string }>(
+		`INSERT INTO pw_sessions (session_id, agent, owner, epoch) VALUES ($1, $2, $3, 1)
+		 ON CONFLICT (session_id) DO UPDATE SET owner = $3, epoch = pw_sessions.epoch + 1, lease_until = NULL RETURNING epoch`,
+		[sessionId, agent, owner],
+	);
+	return Number((claimed.rows[0] as { epoch: string }).epoch);
+}
+
 const REPLAY_PAGE = 500;
 const UNIQUE_VIOLATION = "23505";
 /** The channel a commit is announced on, as `<session id>:<newest seq>`: what `JournalFeed` listens to. */
