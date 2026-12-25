@@ -97,6 +97,12 @@ const MIGRATIONS: readonly string[] = [
 	 );
 	 CREATE INDEX IF NOT EXISTS pw_work_session ON pw_work (session_id);
 	 CREATE INDEX IF NOT EXISTS pw_work_working ON pw_work (kind, at) WHERE status = 'working';`,
+	// Whose a task is, and what the app keeps with it.
+	"ALTER TABLE pw_work ADD COLUMN IF NOT EXISTS owner text, ADD COLUMN IF NOT EXISTS meta text",
+	// The session an agent's task runs in: one made for it, with its id, or an earlier task's that it follows up on.
+	`ALTER TABLE pw_work ADD COLUMN IF NOT EXISTS runs_in text;
+	 UPDATE pw_work SET runs_in = id WHERE agent IS NOT NULL AND runs_in IS NULL;
+	 CREATE INDEX IF NOT EXISTS pw_work_runs_in ON pw_work (runs_in);`,
 ];
 
 /** The schema version this code reads and writes: the number of steps in its history. */
@@ -151,21 +157,22 @@ export async function deleteSessionTree(pool: Pool, sessionId: string): Promise<
 		let found = claim.rowCount !== 0;
 		const tree = await client.query<{ id: string }>(
 			`WITH RECURSIVE tree AS (
-				SELECT id FROM pw_work WHERE session_id = $1 AND agent IS NOT NULL
-				UNION SELECT w.id FROM pw_work w JOIN tree t ON w.session_id = t.id WHERE w.agent IS NOT NULL)
+				SELECT id FROM pw_work WHERE session_id = $1 AND runs_in = id
+				UNION SELECT w.id FROM pw_work w JOIN tree t ON w.session_id = t.id WHERE w.runs_in = w.id)
 			 SELECT id FROM tree WHERE id <> $1`,
 			[sessionId],
 		);
 		const below = tree.rows.map((row) => row.id);
 		if (below.length > 0) await client.query("DELETE FROM pw_sessions WHERE session_id = ANY($1)", [below]);
-		await settleTask(client, sessionId, { status: "failed", reason: "deleted" });
 		const sessions = [sessionId, ...below];
+		const running = await client.query<{ id: string }>("SELECT id FROM pw_work WHERE runs_in = ANY($1) AND status = 'working'", [sessions]);
+		for (const { id } of running.rows) await settleTask(client, id, { status: "failed", reason: "deleted" });
 		for (const table of SESSION_TABLES) {
 			const removed = await client.query(`DELETE FROM ${table} WHERE session_id = ANY($1)`, [sessions]);
 			found ||= removed.rowCount !== 0;
 		}
-		// Its own task, unless that belongs to the session that started it.
-		await client.query("DELETE FROM pw_work WHERE id = $1 AND session_id IS NULL", [sessionId]);
+		// The tasks that ran in them, unless they belong to a session that started them.
+		await client.query("DELETE FROM pw_work WHERE runs_in = ANY($1) AND session_id IS NULL", [sessions]);
 		await client.query("DELETE FROM pw_schedules WHERE spec::jsonb ->> 'sessionId' = ANY($1)", [sessions]);
 		await client.query("COMMIT");
 		return { found, sessions };

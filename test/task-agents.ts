@@ -8,7 +8,7 @@ import { textOf } from "../src/transcript.ts";
 /**
  * Agents for the task tests, `lead` and `worker`, alike but for `onSettled`, with a scripted model. An input is commands
  * separated by `;`, each a tool call of one turn: `delegate <agent> <task, with , for ;>`, `background <agent> <task>`,
- * `danger <text>`, `question <text>`, `hang`. Anything else is echoed.
+ * `danger <text>`, `question <text>`, `hang`. `recall` lists all inputs so far. Anything else is echoed.
  */
 function models(prefix: string) {
 	const faux = fauxProvider({ provider: "faux", api: "faux-tasks", models: [{ id: "m" }] });
@@ -21,6 +21,7 @@ function models(prefix: string) {
 		}
 		if (results.length > 0) return fauxAssistantMessage(`got: ${results.join(" + ")}`);
 		const input = textOf(request.messages.at(-1)?.content);
+		if (input === "recall") return fauxAssistantMessage(`you said: ${request.messages.filter((message) => message.role === "user").map((message) => textOf(message.content)).join(" | ")}`);
 		const calls = input.split(";").flatMap((command) => {
 			const [name, ...rest] = command.trim().split(/\s+/);
 			if (name === "delegate" || name === "background") {

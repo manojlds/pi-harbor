@@ -261,9 +261,12 @@ export class Harbor {
 	 */
 	readonly tasks = {
 		/** Start one that no session waits for. With an `id`, starting it twice is harmless. `on` is the caller's own transaction. */
-		start: async (task: TaskSpec, options: { id?: string; on?: Sql } = {}): Promise<string> => {
+		start: async (
+			task: TaskSpec,
+			options: { id?: string; on?: Sql; /** Whose it is, and anything to keep with it: `get` and `list` give them back. */ owner?: string; meta?: JsonValue } = {},
+		): Promise<string> => {
 			const id = options.id ?? newTaskId();
-			await startTask(options.on ?? this.pool, task, { id });
+			await startTask(options.on ?? this.pool, task, { id, owner: options.owner, meta: options.meta });
 			if (options.on === undefined) this.#host?.kick();
 			return id;
 		},

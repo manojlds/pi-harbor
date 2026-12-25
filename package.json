@@ -1,6 +1,6 @@
 {
 	"name": "pi-harbor",
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"packageManager": "pnpm@12.10.1",
 	"type": "module",
 	"description": "Pi Durable sessions in one Postgres, driven by any number of servers",
@@ -42,7 +42,8 @@
 		"@earendil-works/pi-codemode": "1.11.0",
 		"@earendil-works/pi-durable": "1.11.0",
 		"@earendil-works/pi-env": "1.11.0",
-		"@earendil-works/pi-schema": "1.11.0"
+		"@earendil-works/pi-schema": "1.11.0",
+		"@modelcontextprotocol/server": "^2.6.0"
 	},
 	"devDependencies": {
 		"@earendil-works/chord": "1.11.0",
@@ -51,6 +52,8 @@
 		"@earendil-works/pi-durable": "1.11.0",
 		"@earendil-works/pi-env": "1.11.0",
 		"@earendil-works/pi-schema": "1.11.0",
+		"@modelcontextprotocol/client": "2.6.0",
+		"@modelcontextprotocol/server": "2.6.0",
 		"@types/node": "^24.0.0",
 		"@types/pg": "^8.11.0",
 		"typescript": "^5.9.0",
@@ -69,7 +72,8 @@
 		"./context": "./src/re/context.ts",
 		"./ai/opencode-go": "./src/re/opencode-go.ts",
 		"./codemode": "./src/re/codemode.ts",
-		"./durable/codemode": "./src/re/durable-codemode.ts"
+		"./durable/codemode": "./src/re/durable-codemode.ts",
+		"./mcp": "./src/mcp.ts"
 	},
 	"publishConfig": {
 		"access": "public",
@@ -125,7 +129,16 @@
 			"./durable/codemode": {
 				"types": "./dist/re/durable-codemode.d.ts",
 				"default": "./dist/re/durable-codemode.js"
+			},
+			"./mcp": {
+				"types": "./dist/mcp.d.ts",
+				"default": "./dist/mcp.js"
 			}
+		}
+	},
+	"peerDependenciesMeta": {
+		"@modelcontextprotocol/server": {
+			"optional": true
 		}
 	}
 }

@@ -426,7 +426,11 @@ export class SessionHost {
 			]);
 			const input: unknown = JSON.parse(call.input);
 			if (call.kind === ABORT_KIND) {
-				await held.root.abort(context);
+				// One task's run: if it is still queued, it alone goes; what others asked of the session goes on.
+				const task = (input as { task?: string } | null)?.task;
+				const submission = task === undefined ? undefined : await held.root.commit((tx) => tx.submissionByRequest(held.root.id, task), context);
+				const left = submission === undefined ? undefined : await held.harness.abortSubmission(submission.id, context);
+				if (task === undefined || left === "already_placed") await held.root.abort(context);
 				await this.#cancelStray(held);
 				await this.#settle(call.id, "done", null);
 				return;
@@ -504,7 +508,7 @@ export class SessionHost {
 	async #admit(held: Held, call: CallRow, input: StoredInput) {
 		const { content, data } = typeof input === "string" ? { content: input, data: undefined } : input;
 		const { onInput } = held.agent;
-		const draft = { type: "input", content, requestId: call.request_id } as const;
+		const draft = { type: "input", content, requestId: call.request_id, ...(call.kind === TASK_KIND ? { whenBusy: "followUp" as const } : {}) } as const;
 		if (onInput === undefined) return held.root.submit(draft, context);
 		const id = await held.root.commit(async (tx) => {
 			const before = await tx.submissionByRequest(held.root.id, call.request_id);

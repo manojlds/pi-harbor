@@ -141,6 +141,10 @@ partial answer every 100 ms, which is how finely a stream shows it (Durable's de
   tree with each approved call run once. Twelve such trees finish with every answer once while their server is killed
   four times. A session that waits is let go and not claimed again until something wakes it.
 
+- MCP, with the SDK's own client: a task is started through one server and its answer read from another; a question from
+  an agent two levels down is answered; another user cannot see, answer or cancel it; clients without Tasks, on both
+  protocol versions, get answers, or an id to ask with.
+
 ## Tasks: other agents, approvals, outside work
 
 A task is work a tool call waits for without holding anything: its session is let go, survives restarts, and any
@@ -179,6 +183,8 @@ execute: async (args, api, context) => {
 
 - The tool must be `replay: "safe"`, and what it does before `run` must be safe to repeat.
 - An agent's task runs in a session of its own whose id is the task's, so `sessions.get(task.id).follow()` shows it.
+  With `session: <an earlier task's runsIn>` it goes on in that one instead, after what is already asked there.
+  Cancelling a task that is running also drops the follow-ups queued behind it; cancelling a queued one drops only it.
 - Stopping a session cancels what it waits for, and so on down; background tasks go on. Deleting it deletes theirs.
 - `harbor.tasks.start(...)` starts one from outside a session, and `wait(id)` waits for its end.
 - Tasks nest at most 10 deep. There is no limit on how many run at once.
@@ -186,6 +192,37 @@ execute: async (args, api, context) => {
 - An agent that is itself a task should not leave background tasks: its answer is given when its own run ends, and
   what arrives later goes to its session only.
 - pi-harbor does not check who approves or completes: the app must, before it calls.
+
+## Agents over MCP
+
+`createMcpEndpoint` from `pi-harbor/mcp` serves agents of a harbor as MCP tools, over HTTP. It needs
+`@modelcontextprotocol/server` 2.6 (`npm install @modelcontextprotocol/server`).
+
+```ts
+import { createMcpEndpoint } from "pi-harbor/mcp";
+
+const mcp = createMcpEndpoint(harbor, {
+	name: "acme", version: "1.0.0",
+	agents: { research: { agent: "researcher", description: "Researches a topic and reports", data: (user) => ({ user }) } },
+});
+// In your HTTP server, with web-standard Request and Response. Verify the token first (the MCP SDK has helpers).
+return mcp.fetch(request, { authInfo });
+```
+
+- **A client with the Tasks extension** gets a task at once. It polls it, may cancel it, and is asked, as a form, what
+  the agent or any agent under it asks. The task is the harbor's: any server can answer for it, and a restart loses nothing.
+- **Any other client**, also on the 2025 protocol, gets the answer if it comes within `waitMs` (40 s). Otherwise it is
+  told to call `check_task` later. It answers questions with `answer_question`, and stops a task with `cancel_task`.
+- **Users.** A request without `authInfo` gets 401 unless `allowAnonymous` is set. A task is its user's alone. Who the
+  user is comes from the token's client and `extra.sub`; give `user` if your tokens say it otherwise.
+- **Questions** are tasks of kind `question` whose `data` is `{ text }`; the answer is a string. **Approvals** cannot be
+  given over MCP unless `mayAnswer` allows it, and then only through the client's form, never as a tool the calling
+  model could use.
+- **Follow-ups.** Each answer comes with a `conversation_id`. A call that passes it goes on in that conversation, which
+  the agent remembers; without it a call begins a new one. A follow-up sent while the agent is busy waits its turn.
+- Not covered: streaming the answer as it is
+  written, push updates (`subscriptions/listen` for tasks), and agents of a harbor calling other MCP servers' agents.
+  The SDK marks its Tasks support experimental.
 
 ## Scheduled actions
 

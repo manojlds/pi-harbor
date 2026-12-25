@@ -12,7 +12,7 @@ const directory = mkdtempSync(join(tmpdir(), "pi-harbor-smoke-"));
 const run = (command: string, ...args: string[]) => execFileSync(command, args, { cwd: directory, stdio: "inherit" });
 try {
 	writeFileSync(join(directory, "package.json"), JSON.stringify({ name: "smoke", private: true, type: "module" }));
-	run("npm", "install", "--no-audit", "--no-fund", "--ignore-scripts", tarball, `typescript@${own.devDependencies.typescript}`, `@types/node@${own.devDependencies["@types/node"]}`, `@types/pg@${own.devDependencies["@types/pg"]}`);
+	run("npm", "install", "--no-audit", "--no-fund", "--ignore-scripts", tarball, `@modelcontextprotocol/server@${own.devDependencies["@modelcontextprotocol/server"]}`, `typescript@${own.devDependencies.typescript}`, `@types/node@${own.devDependencies["@types/node"]}`, `@types/pg@${own.devDependencies["@types/pg"]}`);
 	writeFileSync(join(directory, "load.mjs"), `${entries.map((entry) => `await import(${JSON.stringify(entry)});`).join("\n")}
 const { createHarbor } = await import("pi-harbor");
 if (typeof createHarbor !== "function") throw new Error("createHarbor is missing");

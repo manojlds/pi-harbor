@@ -156,6 +156,25 @@ describe("tasks on two servers", { timeout: 30_000 }, () => {
 		await answered(loop, "nested more than 10 deep");
 	});
 
+	it("follow-ups run in turn in the session they name; cancelling a queued one leaves the others", async () => {
+		const agent = `${PREFIX}worker`;
+		const first = await client.tasks.start({ agent, content: "question go?" });
+		const question = await working(first, "question");
+		const dropped = await client.tasks.start({ agent, content: "never", session: first });
+		const last = await client.tasks.start({ agent, content: "recall", session: first });
+		await until("both queued", async () => (await client.pool.query("SELECT 1 FROM pw_submissions WHERE session_id = $1", [first])).rowCount === 3);
+		await client.tasks.cancel(dropped);
+		await until("the cancel", async () => (await client.pool.query("SELECT 1 FROM pw_calls WHERE request_id = $1 AND status = 'done'", [`cancel:${dropped}`])).rowCount === 1);
+		await client.tasks.complete(question.id, "yes");
+		expect(await client.tasks.wait(first, { timeoutMs: 10_000 })).toEqual({ status: "done", text: "got: yes" });
+		expect(await client.tasks.wait(last, { timeoutMs: 10_000 })).toEqual({ status: "done", text: "you said: question go? | recall" });
+		await expect(client.tasks.start({ agent: `${PREFIX}lead`, content: "x", session: first })).rejects.toThrow(/No session/);
+
+		const waiting = await client.tasks.start({ agent, content: "hang", session: first });
+		await client.sessions.delete(first);
+		expect(await client.tasks.get(waiting)).toBeUndefined();
+	});
+
 	it("a start on a transaction that rolls back never happened", async () => {
 		const sql = await client.pool.connect();
 		const id = newSessionId();
