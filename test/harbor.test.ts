@@ -71,7 +71,8 @@ describe("harbor", () => {
 		});
 		await a.schedules.remove(`same-${sessionId}`);
 		await a.schedules.remove(fresh);
-		await sleep(500);
+		// What was delivered before that is still taken in, which takes a busy machine a while.
+		await until("the runs under way to end", async () => (await a.sessions.busy(AGENT)).every((id) => id !== sessionId && !id.startsWith(fresh)));
 
 		// Each due time made one call: no run was delivered by both servers.
 		const delivered = await a.pool.query<{ request_id: string; n: string }>(

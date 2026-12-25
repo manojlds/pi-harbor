@@ -11,6 +11,7 @@ import { PgStorage } from "./pg-storage.ts";
 import type { ApprovalRequest, TaskInfo } from "./tasks.ts";
 import { textOf } from "./transcript.ts";
 import type { AgentUsage } from "./usage.ts";
+import { reasonOf, SPENDING_LIMIT } from "./spending.ts";
 
 export type { ChatAgentUsage, ChatInfo, ChatMessage, ChatPatch, ChatState, ChatTask, ChatUsage, QueuedMessage };
 
@@ -129,7 +130,7 @@ export function createChatEndpoint(harbor: Harbor, options: ChatOptions): ChatEn
 		});
 	};
 	const messageOf = (entry: EntryRecord, requestId: string | undefined): ChatMessage | undefined => {
-		const model = entry.model?.[0] as { content?: unknown; stopReason?: string } | undefined;
+		const model = entry.model?.[0] as { content?: unknown; stopReason?: string; errorMessage?: string } | undefined;
 		const text = textOf(model?.content);
 		if (entry.kind === "pi.user") {
 			if (requestId?.startsWith(REPORT)) return { id: entry.id, role: "task", text, taskId: requestId.slice(REPORT.length) };
@@ -137,7 +138,7 @@ export function createChatEndpoint(harbor: Harbor, options: ChatOptions): ChatEn
 		}
 		if (entry.kind !== "pi.assistant") return undefined;
 		const tools = (Array.isArray(model?.content) ? (model.content as { type?: string; name?: string }[]) : []).flatMap((part) => (part.type === "toolCall" && part.name !== undefined ? [part.name] : []));
-		const incomplete = model?.stopReason === "aborted" ? ("stopped" as const) : model?.stopReason === "error" ? ("failed" as const) : undefined;
+		const incomplete = model?.stopReason === "aborted" ? ("stopped" as const) : model?.stopReason === "error" ? (reasonOf("model_error", model.errorMessage) === SPENDING_LIMIT ? SPENDING_LIMIT : ("failed" as const)) : undefined;
 		if (text === "" && tools.length === 0 && incomplete === undefined) return undefined;
 		return { id: entry.id, role: "assistant", text, ...(tools.length === 0 ? {} : { tools }), ...(incomplete === undefined ? {} : { incomplete }) };
 	};
@@ -210,13 +211,14 @@ export function createChatEndpoint(harbor: Harbor, options: ChatOptions): ChatEn
 		if (used === undefined) return undefined;
 		const idOf = (id: string) => (id === sessionId ? id.slice(PREFIX.length) : id);
 		const [own, ...under] = used.agents as [AgentUsage, ...AgentUsage[]];
-		const shown = [own, ...under.slice(-(AGENTS - 1))].map(({ sessionId: id, parent, label, status, model, context, cost, tokens }): ChatAgentUsage => ({
+		const shown = [own, ...under.slice(-(AGENTS - 1))].map(({ sessionId: id, parent, label, status, model, context, maxCost, cost, tokens }): ChatAgentUsage => ({
 			id: idOf(id),
 			...(parent === undefined ? {} : { parent: idOf(parent) }),
 			label,
 			...(status === undefined ? {} : { status }),
 			...(model === undefined ? {} : { model }),
 			...(context === undefined ? {} : { context }),
+			...(maxCost === undefined ? {} : { maxCost }),
 			cost,
 			tokens,
 		}));
@@ -239,7 +241,7 @@ export function createChatEndpoint(harbor: Harbor, options: ChatOptions): ChatEn
 		]);
 		if (title.rows[0] === undefined) throw missing();
 		const live = root?.live;
-		const failure = live?.run === undefined ? live?.runFailure?.reason : undefined;
+		const failure = live?.run === undefined ? live?.runFailure && reasonOf(live.runFailure.reason, live.runFailure.detail) : undefined;
 		const state: ChatState = {
 			id: row.session_id.slice(PREFIX.length),
 			title: title.rows[0].title,
@@ -398,7 +400,7 @@ export function createChatEndpoint(harbor: Harbor, options: ChatOptions): ChatEn
 				// Made by an earlier try of this request, or not this user's.
 				const mine = await client.query("SELECT 1 FROM ph_chats WHERE session_id = $1 AND owner = $2", [sessionId, user.id]);
 				if (mine.rowCount === 0) throw new Refused(409, "that id is taken");
-			} else await harbor.sessions.create(options.agents[agent] as string, { id: sessionId, on: client });
+			} else await harbor.sessions.create(options.agents[agent] as string, { id: sessionId, user: user.id, on: client });
 			if (content !== undefined) await harbor.sessions.get(sessionId).send(content, { requestId, data: dataOf(user), on: client });
 			await client.query("COMMIT");
 		} catch (error) {

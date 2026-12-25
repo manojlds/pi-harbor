@@ -12,8 +12,8 @@ export interface ChatMessage {
 	readonly taskId?: string;
 	/** On an assistant's message: the tools it called with it. */
 	readonly tools?: readonly string[];
-	/** The answer was cut short: stopped, or the model failed. */
-	readonly incomplete?: "stopped" | "failed";
+	/** The answer was cut short: stopped, the model failed, or a spending limit was reached. */
+	readonly incomplete?: "stopped" | "failed" | "spending_limit";
 }
 
 /** A message that was sent and that the agent has not taken up yet. */
@@ -48,6 +48,8 @@ export interface ChatAgentUsage {
 	readonly model?: string;
 	/** How full its context is, and the most its model takes if known. */
 	readonly context?: { readonly tokens: number; readonly window?: number };
+	/** US dollars it may spend with the agents under it. */
+	readonly maxCost?: number;
 	/** US dollars. */
 	readonly cost: number;
 	readonly tokens: { readonly input: number; readonly output: number; readonly cacheRead: number; readonly cacheWrite: number; readonly total: number };
@@ -74,7 +76,7 @@ export interface ChatState {
 	readonly running: readonly string[];
 	/** Whether the agent is on a message. Its background tasks do not count. */
 	readonly busy: boolean;
-	/** Why the last message got no answer, such as `aborted`, `model_error` or `turn_limit`. */
+	/** Why the last message got no answer, such as `aborted`, `model_error`, `turn_limit` or `spending_limit`. */
 	readonly failure?: string;
 	/** What the agent and the agents under it started, newest first, at most 50. */
 	readonly tasks: readonly ChatTask[];

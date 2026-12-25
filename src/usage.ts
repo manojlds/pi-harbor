@@ -31,6 +31,8 @@ export interface AgentUsage extends Spend {
 	readonly status?: "queued" | "working" | "done" | "failed" | "cancelled";
 	/** `provider/model` of its latest answer. */
 	readonly model?: string;
+	/** What it may spend with the agents under it: its agent's `maxCost`. */
+	readonly maxCost?: number;
 	/**
 	 * How full its context was after its latest answer: what the next request begins with. None before the first answer,
 	 * and after a compaction until the next one. `window` is the most the model takes, if known.
@@ -73,6 +75,7 @@ type Row = {
 	provider: string | null;
 	model: string | null;
 	context_window: string | null;
+	max_cost: number | null;
 };
 
 /** Read from the tables, so from any server and whether or not the agents are running. Undefined if there is no such session. */
@@ -82,7 +85,7 @@ export async function usageOf(sql: Sql, sessionId: string): Promise<SessionUsage
 			SELECT $1::text AS session_id
 			UNION SELECT w.runs_in FROM ph_work w JOIN tree t ON w.session_id = t.session_id WHERE w.runs_in IS NOT NULL)
 		 SELECT t.session_id, coalesce(s.agent, last.agent) AS agent, first.session_id AS parent, first.label, last.status, last.held,
-		        ledger.ledgers, answer.usage, answer.provider, answer.model, m.context_window
+		        ledger.ledgers, answer.usage, answer.provider, answer.model, m.context_window, s.max_cost
 		 FROM tree t
 		 LEFT JOIN ph_sessions s ON s.session_id = t.session_id
 		 LEFT JOIN LATERAL (SELECT w.session_id, w.label, w.at FROM ph_work w WHERE w.runs_in = t.session_id AND t.session_id <> $1 AND w.session_id IN (SELECT session_id FROM tree) ORDER BY w.at, w.id LIMIT 1) first ON true
@@ -125,6 +128,7 @@ export async function usageOf(sql: Sql, sessionId: string): Promise<SessionUsage
 			label: row.label ?? row.agent,
 			...(row.status === null ? {} : { status: row.held && row.status === "working" ? ("queued" as const) : row.status }),
 			...(row.model === null ? {} : { model: `${row.provider}/${row.model}` }),
+			...(row.max_cost === null ? {} : { maxCost: row.max_cost }),
 			...(row.usage === null ? {} : { context: { tokens: Number(row.usage), ...(row.context_window === null ? {} : { window: Number(row.context_window) }) } }),
 			...spent,
 			models,

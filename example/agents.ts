@@ -12,8 +12,8 @@ import { textOf } from "../src/transcript.ts";
  * `pnpm run dev` opens the page. They run on a scripted model with made-up prices, unless `CHAT_MODEL` names one of
  * OpenCode Go, such as `hy4-flash` (needs `OPENCODE_API_KEY`), which costs money. The script knows `research <a>, <b>, ...`, `ask <question>`, `publish <text>` and `write <words>`.
  */
-export function defineChatAgents(harbor: Harbor, options: { prefix?: string; model?: string; tokensPerSecond?: number } = {}): void {
-	const { prefix = "", model, tokensPerSecond = 60 } = options;
+export function defineChatAgents(harbor: Harbor, options: { prefix?: string; model?: string; tokensPerSecond?: number; maxCost?: number } = {}): void {
+	const { prefix = "", model, tokensPerSecond = 60, maxCost } = options;
 	const name = (agent: string) => prefix + agent;
 	type Role = "assistant" | "researcher" | "checker";
 	const use = (role: Role, scripted: string) => ({
@@ -32,7 +32,7 @@ export function defineChatAgents(harbor: Harbor, options: { prefix?: string; mod
 		const agents = { [name("researcher")]: "Researches one topic and reports. Start one for each topic." };
 		registry.install(defineExtension({ name: "assistant", tools: [delegateTool(session, { agents, background: "always" }), questionTool(session), publish] }));
 		registry.install(approvals(session, { needs: (call) => call.name === "publish" && "everyone can read it" }));
-		return { ...use("assistant", "large"), registry, maxTurns: 20, instructions: "You are a helpful assistant in a chat. Answer briefly. Give each separate topic that needs research to a researcher; their reports arrive as messages." };
+		return { ...use("assistant", "large"), registry, maxTurns: 20, ...(maxCost === undefined ? {} : { maxCost }), instructions: "You are a helpful assistant in a chat. Answer briefly. Give each separate topic that needs research to a researcher; their reports arrive as messages." };
 	});
 	harbor.defineAgent(name("researcher"), (session) => {
 		const registry = createRegistry();
@@ -42,7 +42,8 @@ export function defineChatAgents(harbor: Harbor, options: { prefix?: string; mod
 	harbor.defineAgent(name("checker"), () => ({ ...use("checker", "small"), registry: createRegistry(), maxTurns: 3, instructions: "You check a statement and answer in one or two sentences." }));
 }
 
-export default (harbor: Harbor) => defineChatAgents(harbor, { model: process.env.CHAT_MODEL });
+/** `CHAT_MAX_COST`: US dollars one conversation may cost, with the agents under it. Default 0.25. */
+export default (harbor: Harbor) => defineChatAgents(harbor, { model: process.env.CHAT_MODEL, maxCost: Number(process.env.CHAT_MAX_COST ?? 0.25) });
 export const examples = ["Research Rotterdam, Singapore", "Ask me which harbor I like most", "Publish Hello everyone", "Write 400 words about harbors"];
 
 const realModels = (): Models => {

@@ -35,6 +35,7 @@ import { randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import { EFFECT_KIND, JOURNAL_CHANNEL, StorageFenced } from "./storage.ts";
 import { answeredBy } from "./usage.ts";
+import { recordSpend } from "./spending.ts";
 
 // A Pi Durable Storage in Postgres tables: the records as rows, read with queries. It follows Pi Durable's own SQLite
 // storage (MIT, @earendil-works/pi-durable, storage/sqlite) table for table and check for check, with a session id on
@@ -635,6 +636,11 @@ export class PgStorage implements Storage {
 			}
 			await pending.flush(client, session);
 			for (const each of attached) await each.run(client as PoolClient);
+			const spent = batches.slice(0, seqs.length).flat().some((write) => {
+				const id = write.type === "document.change" ? write.id : write.type === "document.create" || write.type === "document.copy" ? write.record.id : undefined;
+				return id !== undefined && state.document(id)?.kind === "pi.usage";
+			});
+			if (spent) await recordSpend(client as PoolClient, session);
 			if (seqs.length > 0) {
 				await client.query("UPDATE ph_meta SET next_id = $2, next_seq = $3 WHERE session_id = $1", [session, Math.max(Number(meta.rows[0].next_id), candidate), next]);
 				// What a `JournalFeed` on any server hears; delivered when the transaction commits.

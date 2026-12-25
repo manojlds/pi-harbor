@@ -124,6 +124,17 @@ const MIGRATIONS: readonly string[] = [
 		context_window bigint NOT NULL,
 		PRIMARY KEY (provider, model)
 	 );`,
+	// What each session spent on each day, which stays when the session is deleted; what a session may spend, and for whom it does.
+	`CREATE TABLE IF NOT EXISTS ph_spend (
+		session_id text NOT NULL,
+		day date NOT NULL,
+		user_id text,
+		cost double precision NOT NULL,
+		PRIMARY KEY (session_id, day)
+	 );
+	 CREATE INDEX IF NOT EXISTS ph_spend_user ON ph_spend (user_id, day);
+	 CREATE INDEX IF NOT EXISTS ph_spend_day ON ph_spend (day);
+	 ALTER TABLE ph_sessions ADD COLUMN IF NOT EXISTS max_cost double precision, ADD COLUMN IF NOT EXISTS user_id text;`,
 ];
 
 /** The schema version this code reads and writes: the number of steps in its history. */
@@ -195,6 +206,8 @@ async function deleteTreeOnce(pool: Pool, sessionId: string): Promise<{ found: b
 			const started = await client.query<{ id: string }>("SELECT id FROM ph_work WHERE session_id = ANY($1) AND runs_in = id AND NOT id = ANY($2)", [next, sessions]);
 			next = started.rows.map((row) => row.id);
 		}
+		// What it spent was spent, but a new session with its id has spent nothing.
+		await client.query("UPDATE ph_spend SET session_id = 'deleted:' || gen_random_uuid() WHERE session_id = ANY($1)", [sessions]);
 		const claim = await client.query("DELETE FROM ph_sessions WHERE session_id = ANY($1)", [sessions]);
 		let found = claim.rowCount !== 0;
 		const running = await client.query<{ id: string }>("SELECT id FROM ph_work WHERE runs_in = ANY($1) AND status = 'working'", [sessions]);

@@ -365,10 +365,32 @@ used.agents.slice(1); // the agents under it, with their parent and status
 
 - It is read from the tables: on any server, also one that runs none of these agents, and long after they ended.
 - **Cost** is what the provider said it billed, if it says so, otherwise the model's list price, and 0 for a model without
-  a price. A request counts once it has ended, also if it failed or was stopped. Deleting a session deletes its costs.
+  a price. A request counts once it has ended, also if it failed or was stopped. Deleting a session deletes its usage; what
+  it spent still counts towards [spending limits](#spending-limits).
 - **Context** is what the latest answer left in it. After a compaction it is not known until the next answer.
 - `createChatEndpoint({ usage: true })` puts it in `state.usage` for the chat's user, updated as agents work. Off by
   default: it shows users what you pay.
+
+## Spending limits
+
+```ts
+harbor.defineAgent("assistant", { models, registry, model, maxCost: 0.5 }); // US dollars per session, with all agents under it
+
+createHarbor({ connectionString, name, spending: {
+	perUser: { usd: 5, days: 1 },          // or (user) => limit, undefined for none
+	total: { usd: 200, days: 30 },
+} });
+await harbor.spent({ days: 1, user });   // what counts towards it
+```
+
+- Checked before every model request, also of agents under a session. Once a limit is reached requests are refused and the run
+  ends `unanswered` with reason `spending_limit` (a chat's `state.failure`). Raise the limit, or wait, and the next message
+  is answered.
+- **It can go over**, by the requests under way when it is reached: several agents at work at once are several requests.
+- **Users** are a chat's user, a task's `owner`, or `sessions.create(agent, { user })`. Agents under a session spend for its user.
+- **Days** are UTC, and today counts as one: `days: 1` starts afresh at midnight UTC.
+- Only what has a price counts: a model that costs 0 is never limited. Deleting a chat gives nothing back.
+- Each server applies its own `spending` to the sessions it runs, so give all servers the same.
 
 ## Agents over MCP
 
@@ -429,8 +451,8 @@ What an app with its own tables needs to treat each of its threads as a session:
 
 `onSettled(context, outcome)` on an agent's definition is called on the server holding the session when the run of
 an input sent with `send()` (or by a schedule) has ended: `{ status: "done", text }`, or
-`{ status: "unanswered", reason, detail }` for a failed model request, an abort or a turn limit (`maxTurns` on the
-definition). `entry` on an answered outcome is the answer as the transcript has it. It is for what the app must do when work stops without the agent saying so, and runs at least once: the
+`{ status: "unanswered", reason, detail }` for a failed model request, an abort, a turn limit (`maxTurns` on the
+definition) or a [spending limit](#spending-limits). `entry` on an answered outcome is the answer as the transcript has it. It is for what the app must do when work stops without the agent saying so, and runs at least once: the
 input's row stays in `ph_calls` until it has returned, so a server that dies first leaves it to the next owner. A
 transcript line of a failed model request ends in `[failed: <the provider's message>]`.
 

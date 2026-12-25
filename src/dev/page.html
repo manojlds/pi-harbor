@@ -275,10 +275,10 @@
 		if (message.role === "task") {
 			const [head, ...rest] = message.text.split("\n\n");
 			const [, label = head, end = ""] = /^Background task "(.*)" (.*?):?$/s.exec(head) ?? [];
-			return el("details", { className: "trace" }, el("summary", {}, icon(end.startsWith("finished") ? "check" : "x"), el("span", {}, el("strong", { textContent: label }), ` ${end}`), icon("right")), el("div", { className: "body" }, ...rich(rest.join("\n\n"))));
+			return el("details", { className: "trace" }, el("summary", {}, icon(end.startsWith("finished") ? "check" : "x"), el("span", {}, el("strong", { textContent: label }), ` ${end.replace("failed: spending_limit", "stopped: a spending limit is reached")}`), icon("right")), el("div", { className: "body" }, ...rich(rest.join("\n\n"))));
 		}
 		const used = message.tools?.length ? el("div", { className: "trace" }, icon("tool"), `Used ${named(message.tools)}`) : undefined;
-		const cut = { stopped: "Stopped", failed: "Cut short: the model failed" }[message.incomplete];
+		const cut = { stopped: "Stopped", failed: "Cut short: the model failed", spending_limit: "Not asked: a spending limit is reached" }[message.incomplete];
 		const body = [...rich(message.text), ...(cut ? [el("p", { className: "quiet", textContent: cut })] : [])];
 		if (body.length === 0) return used ?? el("span", { hidden: true });
 		const node = answer(body, first);
@@ -306,7 +306,7 @@
 		for (const node of old.values()) node.remove();
 	}
 
-	const FAILURES = { aborted: "Stopped.", model_error: "The model failed. Send your message again to retry.", turn_limit: "Stopped after the most steps one answer may take." };
+	const FAILURES = { aborted: "Stopped.", model_error: "The model failed. Send your message again to retry.", turn_limit: "Stopped after the most steps one answer may take.", spending_limit: "Stopped: a spending limit is reached. Raise it to go on." };
 
 	/** Whether the end is in view: then it stays so, whatever is added and however the window changes. */
 	let near = true;
@@ -375,7 +375,7 @@
 		$("meter").ariaLabel = `Context and cost: ${full ?? "unknown"} of the context used, ${dollars(usage.cost)} spent`;
 		const agents = usage.agents.length + usage.more;
 		const sum = (value, text) => el("div", {}, el("strong", { className: "num", textContent: value }), el("span", { className: "quiet", textContent: text }));
-		$("sums").replaceChildren(sum(dollars(usage.cost), agents === 1 ? "spent in this chat" : `spent by ${agents} agents`), sum(full ?? "–", own.context === undefined ? "context not known yet" : own.context.window ? `context, ${short.format(own.context.tokens)} of ${short.format(own.context.window)}` : `${short.format(own.context.tokens)} tokens in context`));
+		$("sums").replaceChildren(sum(dollars(usage.cost), `${own.maxCost === undefined ? "" : `of ${dollars(own.maxCost)} `}${agents === 1 ? "spent in this chat" : `spent by ${agents} agents`}`), sum(full ?? "–", own.context === undefined ? "context not known yet" : own.context.window ? `context, ${short.format(own.context.tokens)} of ${short.format(own.context.window)}` : `${short.format(own.context.tokens)} tokens in context`));
 		const { input, output, cacheRead, cacheWrite, total } = usage.tokens;
 		$("tokens").replaceChildren(...[["Input (uncached)", input], ["Cache read", cacheRead], ["Cache write", cacheWrite], ["Output", output], ["Total", total]].flatMap(([name, n]) => [el("dt", { textContent: name }), el("dd", { textContent: count(n) })]));
 

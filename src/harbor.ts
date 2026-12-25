@@ -11,6 +11,7 @@ import { deleteSessionTree, migrate, prune } from "./storage.ts";
 import { getTasks, listTasks, newTaskId, settleTask, startTask, type TaskInfo, type TaskOutcome, type TaskQuery, type TaskSpec } from "./tasks.ts";
 import type { TranscriptLine } from "./transcript.ts";
 import { type SessionUsage, usageOf } from "./usage.ts";
+import { checkSpending, type Spending, spentIn } from "./spending.ts";
 
 export interface HarborOptions {
 	/** The Postgres every server of this harbor shares. */
@@ -48,6 +49,8 @@ export interface HarborOptions {
 	/** Where immutable files go. Default: the harbor's own Postgres. */
 	readonly blobs?: Blobs;
 	readonly log?: (event: string, fields: Record<string, unknown>) => void;
+	/** What users, and all together, may spend. Holds for the agents this server runs: give all servers the same. For one session, see an agent's `maxCost`. */
+	readonly spending?: Spending;
 }
 
 export interface SessionInfo {
@@ -155,6 +158,7 @@ export class Harbor {
 	#pruning: NodeJS.Timeout | undefined;
 
 	constructor(options: HarborOptions) {
+		if (options.spending !== undefined) checkSpending(options.spending);
 		this.#options = options;
 		this.owner = `${options.name}:${randomUUID().slice(0, 8)}`;
 		this.pool = new pg.Pool({ connectionString: options.connectionString, max: options.maxConnections ?? 10 });
@@ -189,6 +193,11 @@ export class Harbor {
 		return [...this.#agents.keys()];
 	}
 
+	/** US dollars spent in the last `days` days (UTC, today included), by one user or by all: what `spending` compares. Counts deleted sessions too. */
+	spent(options: { readonly days: number; readonly user?: string }): Promise<number> {
+		return spentIn(this.pool, options.days, options.user);
+	}
+
 	/** Make the tables if needed, and start running sessions and hearing changes. */
 	async start(): Promise<void> {
 		await migrate(this.pool);
@@ -203,6 +212,7 @@ export class Harbor {
 			pollMs: this.#options.pollMs,
 			idleMs: this.#options.idleMs,
 			maxSessions: this.#options.maxSessions,
+			spending: this.#options.spending,
 			log: this.#options.log,
 		});
 		this.#host.start();
@@ -235,12 +245,12 @@ export class Harbor {
 		 * Make a session of `agent`, or get the one with this `id`: making it twice is harmless, so an id derived from
 		 * the caller's own record (a task, a thread) needs no lookup first. Without an id it gets a new one.
 		 */
-		create: async (agent: string, options: { id?: string; /** The caller's own transaction to make it in. */ on?: Sql } = {}): Promise<Session> => {
+		create: async (agent: string, options: { id?: string; /** Whom it works for: what it and the agents under it spend counts for them. */ user?: string; /** The caller's own transaction to make it in. */ on?: Sql } = {}): Promise<Session> => {
 			const id = options.id ?? randomUUID();
 			const row = await (options.on ?? this.pool).query<{ agent: string }>(
-				`INSERT INTO ph_sessions (session_id, agent) VALUES ($1, $2)
+				`INSERT INTO ph_sessions (session_id, agent, user_id) VALUES ($1, $2, $3)
 				 ON CONFLICT (session_id) DO UPDATE SET agent = ph_sessions.agent RETURNING agent`,
-				[id, agent],
+				[id, agent, options.user ?? null],
 			);
 			if (row.rows[0]?.agent !== agent) throw new Error(`Session ${id} is a ${row.rows[0]?.agent}, not a ${agent}`);
 			return this.sessions.get(id);

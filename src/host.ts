@@ -12,6 +12,7 @@ import { EFFECT_KIND } from "./storage.ts";
 import { type HeldTasks, heldTasks, settleTask, startHeld, TaskSettled } from "./tasks.ts";
 import { textOf } from "./transcript.ts";
 import { ModelSizes } from "./usage.ts";
+import { checkMaxCost, limitModels, noteSpender, overLimit, reasonOf, type Spending } from "./spending.ts";
 
 const context = BACKGROUND_CONTEXT;
 
@@ -79,6 +80,12 @@ export interface AgentDefinition {
 	readonly instructions?: string;
 	/** The most model turns one run may take before it ends unanswered. Applied when the session is first opened. */
 	readonly maxTurns?: number;
+	/**
+	 * US dollars a session of this agent may spend in all, with every agent under it. Once reached, their model requests
+	 * are refused and their runs end `unanswered` with reason `spending_limit`; what is under way then still ends, so it
+	 * goes over by that much. Raise it and the session goes on. Applied whenever a server takes up the session.
+	 */
+	readonly maxCost?: number;
 	/** Harness settings, such as `progress`: how often a streamed answer is committed, so how finely others see it. */
 	readonly settings?: HarnessOptions["settings"];
 	readonly env?: HarnessOptions["env"];
@@ -165,6 +172,7 @@ export interface HostOptions {
 	/** At most this many sessions claimed per pass. Default 20. */
 	readonly claimBatch?: number;
 	readonly log?: (event: string, fields: Record<string, unknown>) => void;
+	readonly spending?: Spending;
 }
 
 type Held = {
@@ -387,12 +395,15 @@ export class SessionHost {
 			};
 			const gate = new Gate();
 			const agent = typeof factory === "function" ? await factory(session) : factory;
+			checkMaxCost(agent.maxCost);
+			await noteSpender(this.#options.pool, sessionId, agent.maxCost);
 			let held: Held | undefined;
 			let early: Wake | undefined;
 			const harness = await Harness.open(
 				storage,
 				{
-					models: agent.models,
+					// As a function, so that models the app looks up anew each time stay so.
+					models: () => limitModels(typeof agent.models === "function" ? agent.models() : agent.models, () => overLimit(this.#options.pool, sessionId, this.#options.spending ?? {})),
 					registry: gate.guard(agent.registry),
 					settings: { steeringMode: "all", ...agent.settings },
 					env: agent.env,
@@ -550,7 +561,7 @@ export class SessionHost {
 					.then(async (settled): Promise<Outcome> => {
 						if (settled.status !== "done" || settled.type !== "input") {
 							if (settled.status === "done") return { status: "unanswered", reason: "not an input" };
-							return { status: "unanswered", reason: settled.reason, ...(settled.detail === undefined ? {} : { detail: settled.detail }) };
+							return { status: "unanswered", reason: reasonOf(settled.reason, settled.detail), ...(settled.detail === undefined ? {} : { detail: settled.detail }) };
 						}
 						const entry = (await held.root.commit((tx) => tx.entry(AssistantEntry, settled.answer), context)) as EntryRecord;
 						return { status: "done", text: (entry.model ?? []).map((message) => textOf(message.content)).join(""), entry };
