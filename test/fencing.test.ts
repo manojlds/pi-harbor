@@ -2,13 +2,14 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { afterAll, describe, expect, it } from "vitest";
-import { PgJournalStorage, StorageFenced } from "../src/storage.ts";
+import { PgStorage } from "../src/pg-storage.ts";
+import { StorageFenced } from "../src/storage.ts";
 import { closeTestPool, newSessionId, testPool } from "./helpers.ts";
 
 const context = BACKGROUND_CONTEXT;
 afterAll(closeTestPool);
 
-const open = async (storage: PgJournalStorage) =>
+const open = async (storage: PgStorage) =>
 	Harness.open(storage, { models: createModels(), registry: createRegistry() }, context);
 
 /** Append one entry of our own kind to the root conversation. */
@@ -43,22 +44,22 @@ const claim = async (sessionId: string, owner: string) => {
 	return Number(row.rows[0]?.epoch);
 };
 
-describe("PgJournalStorage", () => {
+describe("PgStorage", () => {
 	it("reopens a session as it was left", async () => {
 		const pool = await testPool();
 		const sessionId = newSessionId();
-		const first = await open(await PgJournalStorage.open(pool, sessionId));
+		const first = await open(await PgStorage.open(pool, sessionId));
 		await note(first, "one");
 		await note(first, "two");
 		await first.close(context);
 
-		const storage = await PgJournalStorage.open(pool, sessionId);
+		const storage = await PgStorage.open(pool, sessionId);
 		const second = await open(storage);
 		expect(await notes(second)).toEqual(["one", "two"]);
 		await note(second, "three");
 		await second.close(context);
 
-		const third = await open(await PgJournalStorage.open(pool, sessionId));
+		const third = await open(await PgStorage.open(pool, sessionId));
 		expect(await notes(third)).toEqual(["one", "two", "three"]);
 		await third.close(context);
 	});
@@ -66,12 +67,12 @@ describe("PgJournalStorage", () => {
 	it("refuses the second of two writers at the same seq", async () => {
 		const pool = await testPool();
 		const sessionId = newSessionId();
-		const seed = await open(await PgJournalStorage.open(pool, sessionId));
+		const seed = await open(await PgStorage.open(pool, sessionId));
 		await note(seed, "seed");
 		await seed.close(context);
 
-		const a = await open(await PgJournalStorage.open(pool, sessionId));
-		const b = await open(await PgJournalStorage.open(pool, sessionId));
+		const a = await open(await PgStorage.open(pool, sessionId));
+		const b = await open(await PgStorage.open(pool, sessionId));
 		await note(a, "from a");
 		expect(await fencedBy(note(b, "from b"))).toBe(true);
 		// The Session failed with it: nothing more goes through this view.
@@ -79,7 +80,7 @@ describe("PgJournalStorage", () => {
 		await note(a, "a again");
 		await a.close(context);
 
-		const after = await open(await PgJournalStorage.open(pool, sessionId));
+		const after = await open(await PgStorage.open(pool, sessionId));
 		expect(await notes(after)).toEqual(["seed", "from a", "a again"]);
 		await after.close(context);
 	});
@@ -87,10 +88,10 @@ describe("PgJournalStorage", () => {
 	it("refuses the old owner once the session is claimed again, before the new owner wrote", async () => {
 		const pool = await testPool();
 		const sessionId = newSessionId();
-		const old = await open(await PgJournalStorage.open(pool, sessionId, { epoch: await claim(sessionId, "old") }));
+		const old = await open(await PgStorage.open(pool, sessionId, { epoch: await claim(sessionId, "old") }));
 		await note(old, "old 1");
 
-		const next = await open(await PgJournalStorage.open(pool, sessionId, { epoch: await claim(sessionId, "new") }));
+		const next = await open(await PgStorage.open(pool, sessionId, { epoch: await claim(sessionId, "new") }));
 		expect(await fencedBy(note(old, "old 2"))).toBe(true);
 		await note(next, "new 1");
 		expect(await notes(next)).toEqual(["old 1", "new 1"]);

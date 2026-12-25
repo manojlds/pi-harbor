@@ -5,7 +5,7 @@ import { createRegistry, defineExtension, defineTool, Harness } from "@earendil-
 import { obj, str } from "@earendil-works/pi-schema";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { textOf } from "../example/agent.ts";
-import { createWorld, EFFECT_KIND, PgJournalStorage, StorageFenced, type World } from "../src/index.ts";
+import { createWorld, EFFECT_KIND, PgStorage, StorageFenced, type World } from "../src/index.ts";
 import { closeTestPool, DATABASE_URL, newSessionId, testPool } from "./helpers.ts";
 
 /** An app table and a session changed in one transaction. */
@@ -152,7 +152,7 @@ describe("effects", () => {
 				).rows[0]?.epoch,
 			);
 		const open = async (owner: string) => {
-			const storage = await PgJournalStorage.open(pool, sessionId, { epoch: await claim(owner) });
+			const storage = await PgStorage.open(pool, sessionId, { epoch: await claim(owner) });
 			const harness = await Harness.open(storage, { models: createModels(), registry: createRegistry() }, context);
 			return { storage, root: await harness.root(context) };
 		};

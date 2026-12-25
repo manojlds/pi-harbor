@@ -58,8 +58,6 @@ curl -X POST localhost:4001/sessions/s1/messages -d '{"content":"wait 20","reque
 curl localhost:4002/sessions/s1        # transcript and owner, from any server
 curl -N localhost:4002/sessions/s1/stream   # the same live, as server-sent events
 curl -X POST localhost:4002/sessions/s1/actions/note -d '{"input":{"text":"hi"},"requestId":"n1"}'
-
-node bench/open.ts 1000 10000 50000    # how long a session takes to open, by journal length
 ```
 
 `TOKENS_PER_SECOND=40 PROGRESS_MS=100` on a server makes the scripted model stream (`say 150`) and commits its
@@ -67,16 +65,19 @@ partial answer every 100 ms, which is how finely a stream shows it (Durable's de
 
 ## How it works
 
-- **`src/storage.ts`** `PgJournalStorage`: a Pi Durable `Storage` for one session. Each commit is one row of
-  `pw_journal (session_id, seq, writes)`. Reads come from Durable's own `MemoryStorage`, rebuilt on open by replaying
-  the journal (the design of Vercel's `durable-harness`). One writer at a time is enforced: by the primary key, and
-  by the epoch of the claim the storage was opened under. A refused commit throws `StorageFenced`, which fails that
-  Harness.
+- **`src/pg-storage.ts`** `PgStorage`: a Pi Durable `Storage` in Postgres tables. A session's conversations,
+  entries, tasks, submissions, documents and document revisions are rows under its session id
+  (`src/tables-schema.ts`), read with queries: nothing of a session is held in memory, and opening one costs a
+  single row read however long its history. A commit is one transaction that checks its batches against the stored
+  state and writes them, a statement per table. It follows Pi Durable's own SQLite storage table for table and
+  passes its storage conformance suite. One writer at a time is enforced: a commit is refused if another process
+  committed since, and by the epoch of the claim the storage was opened under. A refused commit throws
+  `StorageFenced`, which fails that Harness.
 - **`src/world.ts`** `World`: the API above. `send` and `call` store a row in `pw_calls` and announce it; `call`
   waits for the result's announcement.
-- **Effects** (`session.transact`, `PgJournalStorage.transact`): the app's writes run in a transaction that is
-  left open; the Session commit that follows carries a `pw.effect` entry, and the storage puts that commit's
-  journal row into the same transaction and commits it. `pw_effects` remembers each key.
+- **Effects** (`session.transact`, `PgStorage.transact`): the app's writes run in a transaction that is left
+  open; the Session commit that follows carries a `pw.effect` entry, and the storage writes that commit in the
+  same transaction and commits it. `pw_effects` remembers each key.
 - **`src/sandbox.ts`** `dockerSandboxes`: one Docker container per session, made at its first tool call and kept
   across turns and servers. Tools reach it through `@earendil-works/pi-env`'s daemon, started with `docker exec`,
   as a Pi Durable `ExecutionEnv`. `Sandboxes` is the interface another sandbox service would implement.
@@ -89,9 +90,9 @@ partial answer every 100 ms, which is how finely a stream shows it (Durable's de
   the sessions it holds, and lets idle sessions go. A server that dies stops renewing; another claims its sessions
   after `leaseMs`. Actions run at least once.
 - **`src/feed.ts`** `JournalFeed`: live sessions for a server's clients, whichever server runs them. Every commit
-  is announced with `NOTIFY`; the feed keeps a copy of each followed session, built from the journal alone, and
-  sends a snapshot and then one event per commit (new entries, and the `pi.live` document: the answer being
-  generated, the running tools).
+  is announced with `NOTIFY`; the feed reads a followed session's tables and sends a snapshot, then one event per
+  commit that added entries, with the `pi.live` document (the answer being generated, the running tools) when it
+  changed. It keeps nothing of the session but the seq its clients were told up to.
 - **`example/server.ts`**: an HTTP server on the API. **`example/agent.ts`**: the scripted model, a slow `wait`
   tool, and two actions.
 
@@ -139,7 +140,6 @@ transcript line of a failed model request ends in `[failed: <the provider's mess
 
 ## Not covered
 
-- **Memory:** a session's whole history is in memory while a server holds or follows it.
 - **Stream granularity:** a stream shows what is committed, so partial text arrives in steps of the progress
   interval, not token by token, and each step carries the whole `pi.live` document.
 - **Idle sessions with a sleep:** letting an idle session go and claiming it again when its sleep is due is written
@@ -160,21 +160,11 @@ transcript line of a failed model request ends in `[failed: <the provider's mess
 - **Old calls:** finished action calls stay in `pw_calls`; nothing removes them yet.
 - Real model calls, auth, load, schema migrations, upgrades under running sessions.
 
-## The store
-
-`PgStorage` (`pi-world/pg-storage`) is a Pi Durable `Storage` in Postgres tables: conversations, entries, tasks,
-submissions, documents and document revisions as rows under their session id, read with queries. Nothing is held in
-memory, a commit is one transaction, and it passes Pi Durable's storage conformance suite. Open it under a claim
-(`claimSession`) and a commit is refused with `StorageFenced` once another process took the session.
-`storage.transact` puts an app's own writes and a Session commit in one transaction.
-
-`PgJournalStorage` is the older store, a journal replayed into memory when a session opens. `SessionHost` still uses
-it; `importJournal` moves a session from it into the tables.
-
 ## Moving a store in
 
 `importSqlite(pool, sessionId, file)` from `pi-world/import-sqlite` copies a store made with Pi Durable's
 `openNodeSqliteStorage` into an empty session, row for row, in one transaction, without writing the file.
-`importJournal(pool, sessionId)` moves a session kept as a journal into the tables. `verifyImport` and
+`importJournal(pool, sessionId)` moves a session written by `PgJournalStorage`, the store pi-world had first (a
+journal of commits replayed into memory at open, `src/storage.ts`), into the tables. `verifyImport` and
 `verifyJournalImport` then read both sides through Pi Durable's storages and list every difference; an empty list
 means nothing was lost.

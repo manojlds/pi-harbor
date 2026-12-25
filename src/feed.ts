@@ -1,13 +1,13 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { MemoryStorage, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
-import type { DocumentId, EntryRecord, Seq, StorageWrite } from "@earendil-works/pi-durable";
+import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import type { DocumentId, EntryRecord } from "@earendil-works/pi-durable";
 import type pg from "pg";
 import type { Notifier } from "./notify.ts";
+import { PgStorage } from "./pg-storage.ts";
 import { JOURNAL_CHANNEL } from "./storage.ts";
 import { lineOf, type TranscriptLine } from "./transcript.ts";
 
 const context = BACKGROUND_CONTEXT;
-const PAGE = 500;
 
 /**
  * What a client following a session gets: first the session as it stands, then one event per commit that changed
@@ -20,14 +20,17 @@ export type FeedEvent =
 
 export type Listener = (event: FeedEvent) => void;
 
-/** A copy of one session kept up to date from its journal, for the clients that follow it on this server. */
+/**
+ * One session as the clients that follow it on this server see it, read from its tables: the root conversation's
+ * entries by the commit they came with, and its `pi.live` document. Nothing of the session is kept here but the seq
+ * the listeners were told up to.
+ */
 class Follower {
 	readonly sessionId: string;
 	readonly listeners = new Set<Listener>();
 	readonly #pool: pg.Pool;
-	readonly #memory = new MemoryStorage();
+	#storage: Promise<PgStorage> | undefined;
 	#lastSeq = 0;
-	#liveId: DocumentId | undefined;
 	#work: Promise<void> = Promise.resolve();
 
 	constructor(pool: pg.Pool, sessionId: string) {
@@ -39,58 +42,66 @@ class Follower {
 		return this.#lastSeq;
 	}
 
-	/** Read the commits this copy lacks and tell the listeners, one pass at a time. */
+	/** Read the commits the listeners were not told yet and tell them, one pass at a time. */
 	catchUp(): Promise<void> {
 		this.#work = this.#work.then(() => this.#read()).catch(() => {});
 		return this.#work;
 	}
 
-	async #read(): Promise<void> {
-		for (;;) {
-			const page = await this.#pool.query<{ seq: string; writes: string }>(
-				"SELECT seq, writes FROM pw_journal WHERE session_id = $1 AND seq > $2 ORDER BY seq LIMIT $3",
-				[this.sessionId, this.#lastSeq, PAGE],
-			);
-			for (const row of page.rows) {
-				const seq = Number(row.seq);
-				const writes = JSON.parse(row.writes) as StorageWrite[];
-				this.#memory.prepareCommit(writes, seq as Seq).apply();
-				this.#lastSeq = seq;
-				const event = await this.#eventOf(seq, writes);
-				if (event !== undefined) for (const listener of this.listeners) listener(event);
-			}
-			if (page.rows.length < PAGE) return;
-		}
+	async #newest(): Promise<number> {
+		const meta = await this.#pool.query<{ seq: string }>("SELECT next_seq - 1 AS seq FROM pw_meta WHERE session_id = $1", [this.sessionId]);
+		return Number(meta.rows[0]?.seq ?? 0);
 	}
 
-	async #eventOf(seq: number, writes: readonly StorageWrite[]): Promise<FeedEvent | undefined> {
-		const entries: EntryRecord[] = [];
-		let liveChanged = false;
-		for (const write of writes) {
-			if (write.type === "entry") {
-				if (write.value.conversationId === ROOT_CONVERSATION_ID) entries.push(write.value);
-			} else if (write.type === "document.create" || write.type === "document.copy") {
-				const { record } = write;
-				if (record.kind !== "pi.live" || record.scope.kind !== "conversation") continue;
-				if (record.scope.conversationId !== ROOT_CONVERSATION_ID) continue;
-				this.#liveId = record.id;
-				liveChanged = true;
-			} else if (write.type === "document.change" || write.type === "document.retire") {
-				if (write.id === this.#liveId) liveChanged = true;
-			}
+	/** The root conversation's entries of the commits in `(after, upTo]`, oldest first. */
+	async #entries(after: number, upTo: number): Promise<{ seq: number; entry: EntryRecord }[]> {
+		const found = await this.#pool.query<{ commit_seq: string; record: string }>(
+			"SELECT commit_seq, record FROM pw_entries WHERE session_id = $1 AND conversation_id = $2 AND commit_seq > $3 AND commit_seq <= $4 ORDER BY id",
+			[this.sessionId, ROOT_CONVERSATION_ID, after, upTo],
+		);
+		return found.rows.map((row) => ({ seq: Number(row.commit_seq), entry: JSON.parse(row.record) as EntryRecord }));
+	}
+
+	/**
+	 * One event per commit in `(lastSeq, newest]` that added entries to the root conversation, and the `pi.live`
+	 * document as it is now with the last of them if it changed in that range. Several changes of it between two
+	 * passes are told once, as their result.
+	 */
+	async #read(): Promise<void> {
+		const newest = await this.#newest();
+		if (newest <= this.#lastSeq) return;
+		const after = this.#lastSeq;
+		const entries = await this.#entries(after, newest);
+		const changed = await this.#pool.query(
+			`SELECT 1 FROM pw_documents d JOIN pw_revisions r ON r.session_id = d.session_id AND r.document_id = d.id
+			 WHERE d.session_id = $1 AND d.kind = 'pi.live' AND d.scope_kind = 'conversation' AND d.owner_id = $2
+				AND r.seq > $3 AND r.seq <= $4 LIMIT 1`,
+			[this.sessionId, ROOT_CONVERSATION_ID, after, newest],
+		);
+		const events: Extract<FeedEvent, { type: "commit" }>[] = [];
+		for (const { seq, entry } of entries) {
+			const last = events.at(-1);
+			if (last?.seq === seq) last.entries.push(lineOf(entry));
+			else events.push({ type: "commit", seq, entries: [lineOf(entry)] });
 		}
-		if (entries.length === 0 && !liveChanged) return undefined;
-		const event: FeedEvent = { type: "commit", seq, entries: entries.map(lineOf) };
-		if (liveChanged) event.live = await this.#live();
-		return event;
+		if (changed.rowCount !== 0) {
+			if (events.length === 0) events.push({ type: "commit", seq: newest, entries: [] });
+			(events.at(-1) as { live?: unknown }).live = await this.#live();
+		}
+		this.#lastSeq = newest;
+		for (const event of events) for (const listener of this.listeners) listener(event);
 	}
 
 	async #live(): Promise<unknown> {
-		if (this.#liveId === undefined) return {};
-		return (await this.#memory.document(this.#liveId, "current", context))?.value ?? {};
+		this.#storage ??= PgStorage.open(this.#pool, this.sessionId);
+		const storage = await this.#storage;
+		const record = await storage.findDocument({ kind: "pi.live", scope: { kind: "conversation", conversationId: ROOT_CONVERSATION_ID } }, "current", context);
+		if (record === undefined) return {};
+		// Retired between the two reads: there is none now.
+		return (await storage.document(record.id as DocumentId, "current", context))?.value ?? {};
 	}
 
-	/** The session as this copy holds it once it caught up: no commit is applied while it is taken. */
+	/** The session as stored once the listeners were told everything before it. */
 	snapshot(): Promise<FeedEvent> {
 		const taken = this.#work.then(() => this.#read()).then(() => this.#snapshot());
 		this.#work = taken.then(
@@ -101,20 +112,7 @@ class Follower {
 	}
 
 	async #snapshot(): Promise<FeedEvent> {
-		const transcript: TranscriptLine[] = [];
-		if (this.#lastSeq > 0) {
-			let cursor: Parameters<MemoryStorage["scanEntries"]>[2];
-			do {
-				const page = await this.#memory.scanEntries(
-					{ conversationId: ROOT_CONVERSATION_ID, order: "ascending" },
-					PAGE,
-					cursor,
-					context,
-				);
-				transcript.push(...page.items.map(lineOf));
-				cursor = page.next;
-			} while (cursor !== undefined);
-		}
+		const transcript = (await this.#entries(0, this.#lastSeq)).map(({ entry }) => lineOf(entry));
 		return { type: "snapshot", seq: this.#lastSeq, transcript, live: await this.#live() };
 	}
 }
@@ -128,8 +126,8 @@ export interface FeedOptions {
 
 /**
  * Live sessions for the clients of one server, whichever server runs them. It hears commit announcements and keeps
- * a copy of each session someone follows here, built from the journal alone: the server that holds a session is
- * not asked, so a stream survives the session moving to another server.
+ * up with each session someone follows here by reading its tables: the server that holds a session is not asked,
+ * so a stream survives the session moving to another server.
  */
 export class JournalFeed {
 	readonly #options: FeedOptions;

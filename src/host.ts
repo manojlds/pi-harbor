@@ -3,7 +3,8 @@ import { AssistantEntry, Harness } from "@earendil-works/pi-durable";
 import type { Conversation, HarnessOptions, Wake } from "@earendil-works/pi-durable";
 import type { Pool } from "pg";
 import { deliverDue } from "./schedules.ts";
-import { EFFECT_KIND, PgJournalStorage } from "./storage.ts";
+import { PgStorage } from "./pg-storage.ts";
+import { EFFECT_KIND } from "./storage.ts";
 import { textOf } from "./transcript.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -245,7 +246,7 @@ export class SessionHost {
 		try {
 			const factory = this.#options.agents.get(agentName);
 			if (factory === undefined) throw new Error(`Agent ${agentName} is not defined here`);
-			const storage = await PgJournalStorage.open(this.#options.pool, sessionId, { epoch });
+			const storage = await PgStorage.open(this.#options.pool, sessionId, { epoch });
 			const session: HeldSession = {
 				id: sessionId,
 				transact: (through, effect) =>

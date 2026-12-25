@@ -414,20 +414,16 @@ type Effect = { readonly client: PoolClient; used: boolean };
 export interface PgStorageOptions {
 	/** The claim on the session's `pw_sessions` row this storage is opened under: a commit is refused once it is taken again. */
 	readonly epoch?: number;
-	/**
-	 * Also append each commit's writes to `pw_journal`, in the commit's transaction, and announce it: what a
-	 * `JournalFeed` on another server follows. Default false.
-	 */
-	readonly journal?: boolean;
 }
 
 /**
  * One Pi Durable session in Postgres tables. Nothing is held in memory: every read is a query, and a commit is one
  * transaction that checks its batches against the stored state and writes them, a statement per table.
  *
- * One writer at a time. Commits of one storage run one after another; across processes the session's `pw_meta` row is
- * locked for the transaction, so two writers cannot interleave, and with `epoch` a commit is refused with
- * `StorageFenced` once the session was claimed again.
+ * One writer at a time, enforced twice. A commit locks the session's `pw_meta` row and is refused if another
+ * process committed since this storage last did; with `epoch`, the claim on the session's `pw_sessions` row it was
+ * opened under, it is also refused once someone claimed the session again, even before they wrote anything. Both
+ * reject with `StorageFenced`, and the storage refuses everything from then on: open the session again to continue.
  */
 export class PgStorage implements Storage {
 	readonly sessionId: string;
@@ -529,9 +525,10 @@ export class PgStorage implements Storage {
 				if (held.rowCount === 0) throw new StorageFenced(session);
 			}
 			let next = Number(meta.rows[0].next_seq);
+			// Someone else committed since this storage last did: what its Session holds in memory is stale.
+			if (next - 1 !== this.#lastSeq) throw new StorageFenced(session);
 			const state = await CommitState.read(client, session, batches);
 			const pending = new PendingWrites();
-			const journal: { seq: number; writes: string }[] = [];
 			for (const [index, writes] of batches.entries()) {
 				let actions: Actions;
 				try {
@@ -557,7 +554,6 @@ export class PgStorage implements Storage {
 				state.apply(writes, actions, seq);
 				pending.add(writes, actions, seq, state);
 				seqs.push(seq);
-				if (this.#options.journal) journal.push({ seq, writes: JSON.stringify(resolved(writes, actions)) });
 				for (const write of writes) {
 					const id = claimOf(write)?.id;
 					if (id !== undefined) candidate = Math.max(candidate, id + 1);
@@ -566,9 +562,7 @@ export class PgStorage implements Storage {
 			await pending.flush(client, session);
 			if (seqs.length > 0) {
 				await client.query("UPDATE pw_meta SET next_id = $2, next_seq = $3 WHERE session_id = $1", [session, Math.max(Number(meta.rows[0].next_id), candidate), next]);
-				if (journal.length > 0) {
-					await client.query("INSERT INTO pw_journal (session_id, seq, writes) SELECT $1, * FROM unnest($2::bigint[], $3::text[])", [session, journal.map((row) => row.seq), journal.map((row) => row.writes)]);
-				}
+				// What a `JournalFeed` on any server hears; delivered when the transaction commits.
 				await client.query("SELECT pg_notify($1, $2)", [JOURNAL_CHANNEL, `${session}:${seqs.at(-1)}`]);
 			}
 			await client.query("COMMIT");
@@ -902,13 +896,4 @@ class DatabaseFailure extends Error {
 		super("The database failed");
 		this.cause = cause;
 	}
-}
-
-/** A batch as the journal keeps it: its copies as the creations they resolved to, so a replay needs no source. */
-function resolved(writes: readonly StorageWrite[], actions: Actions): StorageWrite[] {
-	return writes.map((write) =>
-		write.type === "document.copy"
-			? ({ type: "document.create", record: write.record, content: (actions.get(write.record.id) as Action).content } as unknown as StorageWrite)
-			: write,
-	);
 }

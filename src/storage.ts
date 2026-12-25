@@ -114,6 +114,9 @@ ins AS (INSERT INTO pw_journal (session_id, seq, writes) ${ROWS} WHERE EXISTS (S
 ${STORED}`;
 
 /**
+ * The store pi-world had first, kept to read sessions written with it (`importJournal` moves one into `PgStorage`'s
+ * tables). New sessions use `PgStorage`.
+ *
  * One Pi Durable session in Postgres: an append-only journal of its commits, one row each, keyed by
  * `(session_id, seq)`.
  *
