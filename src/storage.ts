@@ -107,6 +107,16 @@ const MIGRATIONS: readonly string[] = [
 	`ALTER TABLE pw_work ADD COLUMN IF NOT EXISTS group_id text, ADD COLUMN IF NOT EXISTS at_once integer, ADD COLUMN IF NOT EXISTS held boolean NOT NULL DEFAULT false;
 	 CREATE INDEX IF NOT EXISTS pw_work_group ON pw_work (group_id) WHERE group_id IS NOT NULL;
 	 CREATE INDEX IF NOT EXISTS pw_work_held ON pw_work (group_id) WHERE held AND status = 'working';`,
+	// The sessions people chat with through the chat endpoint: whose each is, and what its list shows.
+	`CREATE TABLE IF NOT EXISTS pw_chats (
+		session_id text PRIMARY KEY,
+		owner text NOT NULL,
+		agent text NOT NULL,
+		title text NOT NULL,
+		created_at timestamptz NOT NULL DEFAULT now(),
+		updated_at timestamptz NOT NULL DEFAULT now()
+	 );
+	 CREATE INDEX IF NOT EXISTS pw_chats_owner ON pw_chats (owner, updated_at DESC, session_id DESC);`,
 ];
 
 /** The schema version this code reads and writes: the number of steps in its history. */
@@ -139,7 +149,7 @@ export async function migrate(pool: Pool): Promise<void> {
 }
 
 /** Every table that holds rows of one session, by `session_id`. */
-const SESSION_TABLES = ["pw_meta", "pw_record_ids", "pw_conversations", "pw_entries", "pw_tasks", "pw_submissions", "pw_documents", "pw_revisions", "pw_journal", "pw_calls", "pw_effects", "pw_work"];
+const SESSION_TABLES = ["pw_meta", "pw_record_ids", "pw_conversations", "pw_entries", "pw_tasks", "pw_submissions", "pw_documents", "pw_revisions", "pw_journal", "pw_calls", "pw_effects", "pw_work", "pw_chats"];
 
 /**
  * Remove a session for good: its history, its calls and effects, its claim, the schedules that send to it, and the

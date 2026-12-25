@@ -141,6 +141,8 @@ partial answer every 100 ms, which is how finely a stream shows it (Durable's de
   tree with each approved call run once. Twelve such trees finish with every answer once while their server is killed
   four times. A session that waits is let go and not claimed again until something wakes it.
 
+- Chats over real HTTP on servers that run no agents: streaming, stopping, background work, approvals, other users kept
+  out, signing out while following, a web server gone while an answer is written, and messages sent twice taken once.
 - A server with `maxSessions` never holds more; stopping one with `drainMs` cuts off no call and none runs twice; a workflow
   started from a chat runs on the task servers alone while the chat answers.
 - 120 sessions deleted while they and the agents they started are at work: no error, no deadlock, nothing left behind.
@@ -268,6 +270,47 @@ process.once("SIGTERM", () => void harbor.stop({ drainMs: 600_000 }).then(() => 
 - `harbor.sessions.load()` says per agent how many sessions wait, for how long, and how many run: what to scale by.
 - A session cut off by crashes five times in the same step fails (Pi Durable's `restartLimit`); a drained stop does not count.
 - `scripts/soak.ts` tries it: long agents while task servers are redeployed and killed and chats are timed.
+
+## Chats over HTTP
+
+`createChatEndpoint` from `pi-harbor/chat` serves agents as chats, to your own page or app. You say who a request is from;
+the rest is there: a user's chats, the answer as it is written, stopping it, background work, and what that work asks.
+
+```ts
+import { createChatEndpoint } from "pi-harbor/chat";
+
+const chat = createChatEndpoint(harbor, {
+	user: async (request) => {                       // your sign-in: a cookie, a token
+		const account = await accountOf(request.headers.get("cookie"));
+		return account && { id: account.id };        // nothing: 401
+	},
+	agents: { assistant: "chat" },                   // the name users see, and the agent's in the harbor
+});
+createServer(chat.node);                             // or chat.fetch(request) in any framework
+```
+
+```ts
+import { createChatClient } from "pi-harbor/chat/client";    // in the browser, no dependencies
+
+const client = createChatClient({ url: "/chats" });
+const { id } = await client.create({ content: "Compare these three suppliers" });
+const stop = client.follow(id, (state) => render(state));   // messages, writing, running, tasks, busy: whole, at every change
+await client.send(id, "And their prices");
+```
+
+- **Users.** The hook is asked for every request, and at least every 10 minutes (`maxStreamMs`) for an open stream. A chat
+  is its user's alone: to anyone else it does not exist (404). The agent's `onInput` gets the user as `data.user`.
+- **Sending** resolves once the message is stored. A send whose answer was lost is tried again and taken once.
+- **Following** goes on whichever server runs the agent, and connects again by itself. Only what changed is sent.
+- **Background work** (`delegateTool` with `background`) is in `state.tasks`. How it ended arrives as a message of role
+  `task`, which nobody typed. `client.cancel()` stops it; `client.stop()` stops only the answer.
+- **Questions and approvals** of any agent under the chat have `ask` in `state.tasks`: `client.answer()`, `client.decide()`.
+  By default the chat's user may give both. **If someone else must approve what an agent does, say so with `mayAnswer`.**
+- **What users see** is their messages, the agent's text, the names of its tools and the labels of its tasks. Tool results,
+  thinking and the model's error texts stay on the server. `show` changes or leaves out a message.
+- **Other sites** cannot act for a signed-in user: requests that change something must be JSON, and no CORS is answered.
+  Limit how often a user may send in front of it: it does not.
+- `node example/chat.ts` is a small page with a sign-in, on http://127.0.0.1:4010.
 
 ## Agents over MCP
 

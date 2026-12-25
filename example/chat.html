@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>pi-harbor chat</title>
+<style>
+	:root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+	body { margin: 0 auto; max-width: 46rem; padding: 1rem; }
+	header, form, .row { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }
+	header h1 { font-size: 1.1rem; margin: 0; flex: 1; }
+	button, input, select { font: inherit; padding: 0.4rem 0.7rem; }
+	#say { flex: 1; min-width: 12rem; }
+	.message { margin: 0.8rem 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+	.message b { display: block; font-size: 0.8rem; opacity: 0.7; }
+	.task { border: 1px solid #8886; border-radius: 0.4rem; padding: 0.5rem 0.7rem; margin: 0.4rem 0; }
+	[hidden] { display: none !important; }
+</style>
+<header>
+	<h1>pi-harbor chat</h1>
+	<select id="chats" aria-label="Your chats"></select>
+	<button id="new">New chat</button>
+</header>
+<form id="signin" hidden><input id="name" aria-label="Your name" placeholder="Your name" required /><button>Sign in</button></form>
+<main id="chat">
+	<div id="messages" aria-live="polite"></div>
+	<div id="tasks"></div>
+	<form id="send"><input id="say" aria-label="Message" placeholder="Try: background worker, danger, question, say 80" autocomplete="off" /><button>Send</button><button type="button" id="stop" hidden>Stop</button></form>
+</main>
+<script type="module">
+	import { createChatClient } from "/client/chat-client.js";
+	const client = createChatClient({ url: "/chats" });
+	const $ = (id) => document.getElementById(id);
+	const el = (tag, text, props = {}) => Object.assign(document.createElement(tag), { textContent: text, ...props });
+	let id;
+	let unfollow = () => {};
+
+	const line = (who, text) => {
+		const box = el("div", "", { className: "message" });
+		box.append(el("b", who), text);
+		return box;
+	};
+	const signIn = (needed) => {
+		$("signin").hidden = !needed;
+		$("chat").hidden = needed;
+	};
+	function render(state) {
+		const names = { user: "You", assistant: "Agent", task: "Background task" };
+		$("messages").replaceChildren(
+			...state.messages.map((message) => line(names[message.role], message.text || `(used ${message.tools?.join(", ")})`)),
+			...state.queued.map((message) => line("You, waiting", message.text)),
+			...(state.writing ? [line("Agent, writing", state.writing)] : state.busy ? [line("Agent", state.running.length ? `working: ${state.running.join(", ")}` : "…")] : []),
+			...(state.failure ? [line("No answer", state.failure)] : []),
+		);
+		$("tasks").replaceChildren(
+			...state.tasks.filter((task) => task.status === "working").map((task) => {
+				const box = el("div", "", { className: "task" });
+				const row = el("div", "", { className: "row" });
+				if (task.ask?.tool) {
+					box.append(`Allow ${task.ask.tool} ${JSON.stringify(task.ask.arguments)}?`, row);
+					row.append(el("button", "Allow", { onclick: () => client.decide(id, task.id, true) }), el("button", "Refuse", { onclick: () => client.decide(id, task.id, false) }));
+				} else if (task.ask) {
+					box.append(task.ask.question, row);
+					row.append(el("button", "Answer", { onclick: () => { const answer = prompt(task.ask.question); if (answer) client.answer(id, task.id, answer); } }));
+				} else {
+					box.append(`${task.label} is working`, row);
+					if (task.kind === "agent") row.append(el("button", "Cancel", { onclick: () => client.cancel(id, task.id) }));
+				}
+				return box;
+			}),
+		);
+		$("stop").hidden = !state.busy;
+	}
+	async function open(next) {
+		unfollow();
+		id = next;
+		$("messages").replaceChildren();
+		$("tasks").replaceChildren();
+		if (id) unfollow = client.follow(id, render, (error) => (error.status === 401 ? signIn(true) : start()));
+		const { chats } = await client.list();
+		$("chats").replaceChildren(...(id ? [] : [el("option", "New chat", { value: "" })]), ...chats.map((chat) => el("option", chat.title, { value: chat.id, selected: chat.id === id })));
+	}
+	async function start() {
+		try {
+			const { chats } = await client.list();
+			signIn(false);
+			await open(chats[0]?.id);
+		} catch (error) {
+			if (error.status !== 401) throw error;
+			signIn(true);
+		}
+	}
+	$("signin").onsubmit = async (event) => {
+		event.preventDefault();
+		await fetch("/sign-in", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: $("name").value }) });
+		await start();
+	};
+	$("send").onsubmit = async (event) => {
+		event.preventDefault();
+		const content = $("say").value;
+		if (!content.trim()) return;
+		$("say").value = "";
+		if (id) await client.send(id, content);
+		else await open((await client.create({ content })).id);
+	};
+	$("stop").onclick = () => client.stop(id);
+	$("new").onclick = () => open(undefined);
+	$("chats").onchange = (event) => event.target.value && open(event.target.value);
+	await start();
+</script>
+</html>
