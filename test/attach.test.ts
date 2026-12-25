@@ -18,9 +18,13 @@ describe("PgStorage.attach", () => {
 		const harness = await Harness.open(storage, { models: createModels(), registry: createRegistry() }, context);
 		const root = await harness.root(context);
 		const stored = async () => (await pool.query<{ n: number }>("SELECT n FROM test_attached WHERE session_id = $1 ORDER BY n", [sessionId])).rows.map((row) => row.n);
+		const heard: number[] = [];
 		const write = (n: number) =>
 			root.commit(async (tx) => {
-				const id = storage.attach(async (sql) => void (await sql.query("INSERT INTO test_attached VALUES ($1, $2)", [sessionId, n])));
+				const id = storage.attach(
+					async (sql) => void (await sql.query("INSERT INTO test_attached VALUES ($1, $2)", [sessionId, n])),
+					() => heard.push(n),
+				);
 				await tx.appendEntry(root.id, { kind: EFFECT_KIND, data: { id } });
 			}, context);
 
@@ -37,6 +41,8 @@ describe("PgStorage.attach", () => {
 		const before = storage.lastSeq;
 		await expect(write(-1)).rejects.toThrow();
 		expect(await stored()).toEqual([1, 2, 3, 4]);
+		// Told of each one stored, and not of the one refused.
+		expect(heard).toEqual([1, 2, 3, 4]);
 		const after = await PgStorage.view(pool, sessionId);
 		expect(after.lastSeq).toBe(before);
 	});

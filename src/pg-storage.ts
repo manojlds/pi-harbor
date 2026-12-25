@@ -411,7 +411,7 @@ const page = <T extends { id: number }>(values: T[], limit: number, order: "asce
 
 type Effect = { readonly client: PoolClient; used: boolean };
 /** SQL that goes into the transaction of the commit carrying its marker entry. */
-type Attached = (sql: PoolClient) => Promise<void>;
+type Attached = { run(sql: PoolClient): Promise<void>; stored?(): void };
 
 export interface PgStorageOptions {
 	/** The claim on the session's `pw_sessions` row this storage is opened under: a commit is refused once it is taken again. */
@@ -535,6 +535,7 @@ export class PgStorage implements Storage {
 
 	async #commitOnce(batches: readonly (readonly StorageWrite[])[], receive: (index: number, seq: Seq) => void, forced: readonly number[] | undefined): Promise<CommitResult> {
 		this.#assertOpen();
+		const attached: Attached[] = [];
 		const session = this.sessionId;
 		const effect = this.#effectOf(batches);
 		const client = effect?.client ?? (await this.#pool.connect());
@@ -558,7 +559,6 @@ export class PgStorage implements Storage {
 			if (next - 1 !== this.#lastSeq) throw new StorageFenced(session);
 			const state = await CommitState.read(client, session, batches);
 			const pending = new PendingWrites();
-			const attached: Attached[] = [];
 			for (const [index, writes] of batches.entries()) {
 				let actions: Actions;
 				try {
@@ -591,7 +591,7 @@ export class PgStorage implements Storage {
 				}
 			}
 			await pending.flush(client, session);
-			for (const run of attached) await run(client as PoolClient);
+			for (const each of attached) await each.run(client as PoolClient);
 			if (seqs.length > 0) {
 				await client.query("UPDATE pw_meta SET next_id = $2, next_seq = $3 WHERE session_id = $1", [session, Math.max(Number(meta.rows[0].next_id), candidate), next]);
 				// What a `JournalFeed` on any server hears; delivered when the transaction commits.
@@ -608,6 +608,7 @@ export class PgStorage implements Storage {
 		}
 		this.#nextId = Math.max(this.#nextId, candidate);
 		if (seqs.length > 0) this.#lastSeq = seqs.at(-1) as number;
+		for (const each of attached) each.stored?.();
 		for (const [index, seq] of seqs.entries()) receive(index, seq as Seq);
 		return (refusedSet ? { kind: "refused", stored: seqs.length, refused } : { kind: "stored", stored: seqs.length }) as CommitResult;
 	}
@@ -639,11 +640,12 @@ export class PgStorage implements Storage {
 	 * this in the commit's callback and append an entry of kind `EFFECT_KIND` with `data.id` set to the id returned:
 	 * the storage runs `run` on its own connection when it writes that commit, after the commit's records, and an
 	 * error from it fails the commit. Nothing is held open meanwhile, so `run` should carry what to write, not read
-	 * and decide. `detach` the id if the callback ends without committing.
+	 * and decide. `stored` is called once the commit is in the database, before the Session hears of it, so what it
+	 * updates is never behind the Session. `detach` the id if the callback ends without committing.
 	 */
-	attach(run: (sql: PoolClient) => Promise<void>): string {
+	attach(run: (sql: PoolClient) => Promise<void>, stored?: () => void): string {
 		const id = randomUUID();
-		this.#attached.set(id, run);
+		this.#attached.set(id, { run, ...(stored ? { stored } : {}) });
 		return id;
 	}
 

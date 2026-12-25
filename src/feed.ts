@@ -93,8 +93,12 @@ class Follower {
 	}
 
 	async #live(): Promise<unknown> {
-		this.#storage ??= PgStorage.view(this.#pool, this.sessionId);
-		const storage = await this.#storage;
+		const opening = (this.#storage ??= PgStorage.view(this.#pool, this.sessionId));
+		const storage = await opening.catch((error) => {
+			// Not kept: the next pass opens it again, or one failed query would end this stream for good.
+			if (this.#storage === opening) this.#storage = undefined;
+			throw error;
+		});
 		const record = await storage.findDocument({ kind: "pi.live", scope: { kind: "conversation", conversationId: ROOT_CONVERSATION_ID } }, "current", context);
 		if (record === undefined) return {};
 		// Retired between the two reads: there is none now.

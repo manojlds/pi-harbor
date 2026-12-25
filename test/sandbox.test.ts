@@ -92,6 +92,10 @@ describe("sandbox", () => {
 		const other = await b.sessions.create("coder", { id: otherId });
 		await other.send("sh ls | wc -l", { requestId: "r1" });
 		expect(await answer(b, otherId, 1)).toBe("[b] tool said: 0");
+
+		// Gone before the next test, whose session it would otherwise take.
+		await b.stop();
+		worlds.splice(worlds.indexOf(b), 1);
 	}, 90_000);
 
 	it("an idle session's container is stopped and started again by its next tool call; deleting the session removes it", async () => {
