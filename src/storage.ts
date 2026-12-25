@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import { BLOBS_SCHEMA } from "./blobs.ts";
 import { TABLES_SCHEMA } from "./tables-schema.ts";
+import { settleTask } from "./tasks.ts";
 
 /**
  * Another process committed to this session after this one opened it. Nothing of the refused commit is stored, and the
@@ -77,6 +78,25 @@ const MIGRATIONS: readonly string[] = [
 	// What a feed reads after each commit: the entries and document changes since the last one it told of.
 	`CREATE INDEX IF NOT EXISTS pw_entries_commit ON pw_entries (session_id, commit_seq);
 	 CREATE INDEX IF NOT EXISTS pw_revisions_seq ON pw_revisions (session_id, seq);`,
+	// Tasks a session waits for: another agent's work, an approval, or a job done elsewhere.
+	`CREATE TABLE IF NOT EXISTS pw_work (
+		id text PRIMARY KEY,
+		session_id text,
+		kind text NOT NULL,
+		agent text,
+		label text NOT NULL,
+		input text NOT NULL,
+		waiter bigint,
+		key text,
+		notify text,
+		depth integer NOT NULL,
+		status text NOT NULL DEFAULT 'working',
+		outcome text,
+		at timestamptz NOT NULL DEFAULT now(),
+		settled_at timestamptz
+	 );
+	 CREATE INDEX IF NOT EXISTS pw_work_session ON pw_work (session_id);
+	 CREATE INDEX IF NOT EXISTS pw_work_working ON pw_work (kind, at) WHERE status = 'working';`,
 ];
 
 /** The schema version this code reads and writes: the number of steps in its history. */
@@ -109,27 +129,46 @@ export async function migrate(pool: Pool): Promise<void> {
 }
 
 /** Every table that holds rows of one session, by `session_id`. */
-const SESSION_TABLES = ["pw_meta", "pw_record_ids", "pw_conversations", "pw_entries", "pw_tasks", "pw_submissions", "pw_documents", "pw_revisions", "pw_journal", "pw_calls", "pw_effects"];
+const SESSION_TABLES = ["pw_meta", "pw_record_ids", "pw_conversations", "pw_entries", "pw_tasks", "pw_submissions", "pw_documents", "pw_revisions", "pw_journal", "pw_calls", "pw_effects", "pw_work"];
 
 /**
- * Remove a session for good: its history, its calls and effects, its claim, and the schedules that send to it. One
+ * Remove a session for good: its history, its calls and effects, its claim, the schedules that send to it, and the
+ * tasks it started with their sessions. If it is itself a task's session, that task fails as `deleted`. One
  * transaction. A server that holds it is refused at its next commit and lets it go. Returns whether there was one.
  * Its sandbox, if it has one, is the caller's to destroy.
  */
 export async function deleteSession(pool: Pool, sessionId: string): Promise<boolean> {
+	return (await deleteSessionTree(pool, sessionId)).found;
+}
+
+/** `deleteSession`, saying which sessions went: it and those of the tasks it started, and theirs. */
+export async function deleteSessionTree(pool: Pool, sessionId: string): Promise<{ found: boolean; sessions: string[] }> {
 	const client = await pool.connect();
 	try {
 		await client.query("BEGIN");
 		// First, and locked: a commit in flight under the claim either landed before this or finds no claim.
 		const claim = await client.query("DELETE FROM pw_sessions WHERE session_id = $1", [sessionId]);
 		let found = claim.rowCount !== 0;
+		const tree = await client.query<{ id: string }>(
+			`WITH RECURSIVE tree AS (
+				SELECT id FROM pw_work WHERE session_id = $1 AND agent IS NOT NULL
+				UNION SELECT w.id FROM pw_work w JOIN tree t ON w.session_id = t.id WHERE w.agent IS NOT NULL)
+			 SELECT id FROM tree WHERE id <> $1`,
+			[sessionId],
+		);
+		const below = tree.rows.map((row) => row.id);
+		if (below.length > 0) await client.query("DELETE FROM pw_sessions WHERE session_id = ANY($1)", [below]);
+		await settleTask(client, sessionId, { status: "failed", reason: "deleted" });
+		const sessions = [sessionId, ...below];
 		for (const table of SESSION_TABLES) {
-			const removed = await client.query(`DELETE FROM ${table} WHERE session_id = $1`, [sessionId]);
+			const removed = await client.query(`DELETE FROM ${table} WHERE session_id = ANY($1)`, [sessions]);
 			found ||= removed.rowCount !== 0;
 		}
-		await client.query("DELETE FROM pw_schedules WHERE spec::jsonb ->> 'sessionId' = $1", [sessionId]);
+		// Its own task, unless that belongs to the session that started it.
+		await client.query("DELETE FROM pw_work WHERE id = $1 AND session_id IS NULL", [sessionId]);
+		await client.query("DELETE FROM pw_schedules WHERE spec::jsonb ->> 'sessionId' = ANY($1)", [sessions]);
 		await client.query("COMMIT");
-		return found;
+		return { found, sessions };
 	} catch (error) {
 		await client.query("ROLLBACK").catch(() => {});
 		throw error;
@@ -143,7 +182,7 @@ export async function deleteSession(pool: Pool, sessionId: string): Promise<bool
  * a tool call that is run again after a crash from applying its effect twice. Returns how many rows went.
  */
 export async function prune(pool: Pool, keepMs: number): Promise<number> {
-	const calls = await pool.query("DELETE FROM pw_calls WHERE status <> 'pending' AND at < now() - $1 * interval '1 millisecond'", [keepMs]);
+	const calls = await pool.query("DELETE FROM pw_calls WHERE status IN ('done', 'failed') AND at < now() - $1 * interval '1 millisecond'", [keepMs]);
 	const effects = await pool.query("DELETE FROM pw_effects WHERE at < now() - $1 * interval '1 millisecond'", [keepMs]);
 	return (calls.rowCount ?? 0) + (effects.rowCount ?? 0);
 }

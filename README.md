@@ -102,6 +102,8 @@ partial answer every 100 ms, which is how finely a stream shows it (Durable's de
   is announced with `NOTIFY`; the feed reads a followed session's tables and sends a snapshot, then one event per
   commit that added entries, with the `pi.live` document (the answer being generated, the running tools) when it
   changed. It keeps nothing of the session but the seq its clients were told up to.
+- **`src/tasks.ts`**: tasks are rows of `pw_work`. Ending one and storing the call that wakes who waits (`pw.signal`)
+  are one statement; the server holding that session, or the next to claim it, delivers it to the sleeping tool call.
 - **`example/server.ts`**: an HTTP server on the API. **`example/agent.ts`**: the scripted model, a slow `wait`
   tool, and two actions.
 
@@ -133,6 +135,57 @@ partial answer every 100 ms, which is how finely a stream shows it (Durable's de
   write rolled back with its refused commit.
 - Turns: an input sent on a transaction that rolls back never existed; each input runs with its own model and tools;
   an abort stops a hanging tool and the next input runs; a watch shows a helper's conversation.
+
+- Tasks: an agent hands work to two others in one turn and gets both answers. Every server is `kill -9`ed while a tree
+  of agents waits for two approvals and a question; those are answered with no server up, and a new server finishes the
+  tree with each approved call run once. Twelve such trees finish with every answer once while their server is killed
+  four times. A session that waits is let go and not claimed again until something wakes it.
+
+## Tasks: other agents, approvals, outside work
+
+A task is work a tool call waits for without holding anything: its session is let go, survives restarts, and any
+server continues it once the task ends.
+
+```ts
+import { approvals, delegateTool } from "pi-harbor";
+
+harbor.defineAgent("lead", (session) => {
+	const registry = createRegistry();
+	registry.install(defineExtension({ name: "lead", tools: [
+		// The model hands work to another agent. `background` lets it go on; the answer then arrives as a message.
+		delegateTool(session, { agents: { researcher: "Finds and checks facts" }, background: true }),
+	] }));
+	// Calls of these tools wait until someone allows them.
+	registry.install(approvals(session, { needs: ({ name }) => name === "deploy" && "this changes production" }));
+	return { models, registry, model };
+});
+
+// On any server, for a page or an API:
+const open = await harbor.tasks.list({ under: sessionId, status: "working" }); // also what its agents wait for, however deep
+await harbor.tasks.approve(open[0].id, { by: "manoj" });                       // or deny(id, { reason })
+```
+
+A tool of your own starts tasks, of any number and kind, with `session.tasks.run`:
+
+```ts
+execute: async (args, api, context) => {
+	const ran = await session.tasks.run(api, {
+		facts: { agent: "researcher", content: args.topic },
+		budget: { kind: "question", data: { text: "What may it cost?" } }, // ends with harbor.tasks.complete(id, value)
+	}, context, { timeoutMs: 86_400_000 });
+	if (ran.park) return ran.park; // execute runs again when they have ended
+	const { facts, budget } = ran.outcomes; // { status: "done", text, value } | { status: "failed" | "cancelled", reason }
+```
+
+- The tool must be `replay: "safe"`, and what it does before `run` must be safe to repeat.
+- An agent's task runs in a session of its own whose id is the task's, so `sessions.get(task.id).follow()` shows it.
+- Stopping a session cancels what it waits for, and so on down; background tasks go on. Deleting it deletes theirs.
+- `harbor.tasks.start(...)` starts one from outside a session, and `wait(id)` waits for its end.
+- Tasks nest at most 10 deep. There is no limit on how many run at once.
+- A task whose agent no running server defines waits until one does.
+- An agent that is itself a task should not leave background tasks: its answer is given when its own run ends, and
+  what arrives later goes to its session only.
+- pi-harbor does not check who approves or completes: the app must, before it calls.
 
 ## Scheduled actions
 
@@ -185,7 +238,7 @@ transcript line of a failed model request ends in `[failed: <the provider's mess
 - **A server that stalls** (rather than dies) past its lease keeps running a tool until its next commit is refused,
   so a tool's side effects can happen on two servers. Durable's replay policy for tools applies as after a crash.
 - **Long asks** are waited for in the asking server's memory (the ask itself is stored): a rerun after a crash
-  finds it by request ID, but the asking tool holds its turn meanwhile instead of sleeping durably.
+  finds it by request ID, but the asking tool holds its turn meanwhile. `session.tasks.run` does not.
 - **Cron expressions** are parsed by `cron-parser`; only `everyMs` is tested.
 - **Old calls:** finished action calls stay in `pw_calls`; nothing removes them yet.
 - Real model calls, auth, load, schema migrations, upgrades under running sessions.

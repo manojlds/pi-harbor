@@ -1,6 +1,6 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { AssistantEntry, Harness } from "@earendil-works/pi-durable";
-import type { CommitOptions, Conversation, EntryRecord, HarnessOptions, Tx, Wake } from "@earendil-works/pi-durable";
+import type { CommitOptions, Conversation, EntryRecord, HarnessOptions, TaskId, Tx, Wake } from "@earendil-works/pi-durable";
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { Pool } from "pg";
@@ -8,6 +8,7 @@ import { alarmAt } from "./alarm.ts";
 import { deliverDue } from "./schedules.ts";
 import { type Also, type Committer as Commits, commitWith, PgStorage } from "./pg-storage.ts";
 import { EFFECT_KIND } from "./storage.ts";
+import { type HeldTasks, heldTasks, settleTask, TaskSettled } from "./tasks.ts";
 import { textOf } from "./transcript.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -22,6 +23,10 @@ export const INPUT_KIND = "pw.input";
 export const ASK_KIND = "pw.ask";
 /** The kind of call that `abort()` stores: stop what the session is doing. */
 export const ABORT_KIND = "pw.abort";
+/** The kind of call that starts an agent's task in the task's own session: an input whose outcome is the task's. */
+export const TASK_KIND = "pw.task";
+/** The kind of call that tells a session's sleeping tool call that a task it waits for ended. */
+export const SIGNAL_KIND = "pw.signal";
 
 /** What `send()` stores: the text alone, or with the app's own `data` for `onInput`. */
 export type StoredInput = string | { readonly content: string; readonly data: JsonValue };
@@ -108,6 +113,8 @@ type Committer = {
 /** What an agent's factory gets: the session it is making the definition for, on this server. */
 export interface HeldSession {
 	readonly id: string;
+	/** Work this session's tools hand to other agents, to people or to other systems, and wait for without holding a server. */
+	readonly tasks: HeldTasks;
 	/**
 	 * Change the app's own tables and this session together: `run` writes to Postgres on the connection it gets, and
 	 * its writes land in one transaction with a commit of `through` (a tool's `api`, or an action's `root`); `write`
@@ -173,8 +180,8 @@ type Held = {
 	readonly queued: Set<string>;
 	/** The asks admitted here whose answer is awaited. */
 	asks: number;
-	/** The asks admitted here, by call id: pending in the table until answered, and not to be queued again. */
-	readonly admitted: Set<string>;
+	/** The asks admitted here, by call id, with their submission: pending in the table until answered, and not to be queued again. */
+	readonly admitted: Map<string, number>;
 };
 
 /** `onInput` threw: the input was not admitted and will not be. */
@@ -290,9 +297,12 @@ export class SessionHost {
 		try {
 			const factory = this.#options.agents.get(agentName);
 			if (factory === undefined) throw new Error(`Agent ${agentName} is not defined here`);
+			// Inputs whose run was asleep when the session was let go: waited for here again.
+			await this.#options.pool.query("UPDATE pw_calls SET status = 'pending' WHERE session_id = $1 AND status = 'parked'", [sessionId]);
 			const storage = await PgStorage.open(this.#options.pool, sessionId, { epoch });
 			const session: HeldSession = {
 				id: sessionId,
+				tasks: heldTasks(this.#options.pool, sessionId),
 				transact: (through, effect) =>
 					storage.transact(effect.key, effect.run, (id) =>
 						through.commit(async (tx) => {
@@ -338,7 +348,7 @@ export class SessionHost {
 				calls: Promise.resolve(),
 				queued: new Set(),
 				asks: 0,
-				admitted: new Set(),
+				admitted: new Map(),
 			};
 			this.#held.set(sessionId, held);
 			this.#onWake(held, harness.wake());
@@ -363,7 +373,7 @@ export class SessionHost {
 	/** Keep the session's row saying whether it has work and when it next wakes: what other servers claim by. */
 	#onWake(held: Held, wake: Wake): void {
 		held.wake = wake;
-		if (wake.active) held.busyAt = Date.now();
+		held.busyAt = Date.now();
 		held.alarm?.();
 		held.alarm = undefined;
 		if (wake.at !== undefined && this.#held.get(held.sessionId) === held) {
@@ -417,6 +427,7 @@ export class SessionHost {
 			const input: unknown = JSON.parse(call.input);
 			if (call.kind === ABORT_KIND) {
 				await held.root.abort(context);
+				await this.#cancelStray(held);
 				await this.#settle(call.id, "done", null);
 				return;
 			}
@@ -426,7 +437,15 @@ export class SessionHost {
 				await pool.query("DELETE FROM pw_calls WHERE id = $1", [call.id]);
 				return;
 			}
-			if (call.kind === INPUT_KIND || call.kind === ASK_KIND) {
+			if (call.kind === SIGNAL_KIND) {
+				const { waiter, key, id } = input as { waiter: number; key: string; id: string };
+				// Whatever it says is final: the call has it, had it already, or ended without it.
+				const result = await held.harness.signal(waiter as TaskId, TaskSettled, key, { id }, context);
+				if (result === "invalid") this.#log("signal_invalid", { session: held.sessionId, task: id });
+				await pool.query("DELETE FROM pw_calls WHERE id = $1", [call.id]);
+				return;
+			}
+			if (call.kind === INPUT_KIND || call.kind === ASK_KIND || call.kind === TASK_KIND) {
 				// Admitted here, settled whenever the run ends: the session's other calls do not wait for it. After a
 				// crash the next owner comes by again, finds the same submission by its request ID, and waits in turn.
 				const ask = call.kind === ASK_KIND;
@@ -434,7 +453,7 @@ export class SessionHost {
 					? await held.root.submit({ type: "input", content: input as string, requestId: call.request_id, whenBusy: "followUp" }, context)
 					: await this.#admit(held, call, input as StoredInput);
 				held.asks++;
-				held.admitted.add(call.id);
+				held.admitted.set(call.id, submission.id);
 				void submission
 					.wait(context)
 					.then(async (settled): Promise<Outcome> => {
@@ -453,6 +472,8 @@ export class SessionHost {
 						// The Harness closed or failed under the wait: the call stays for the next owner.
 						() => {},
 					)
+					// It stays stored, and is seen to again when the session is next claimed.
+					.catch((error) => this.#log("settle_failed", { session: held.sessionId, error: String(error) }))
 					.finally(() => {
 						held.asks--;
 						held.busyAt = Date.now();
@@ -471,7 +492,7 @@ export class SessionHost {
 			if (this.#held.get(held.sessionId) !== held) return;
 			this.#log("call_failed", { session: held.sessionId, kind: call.kind, error: String(error) });
 			if (error instanceof InputRefused) await this.#settled(held, call, { status: "unanswered", reason: "refused", detail: error.message }).catch(() => {});
-			if (call.kind !== INPUT_KIND && call.kind !== ASK_KIND) await this.#settle(call.id, "failed", String((error as Error).message ?? error));
+			if (![INPUT_KIND, ASK_KIND, TASK_KIND, SIGNAL_KIND].includes(call.kind)) await this.#settle(call.id, "failed", String((error as Error).message ?? error));
 		} finally {
 			held.busyAt = Date.now();
 			// The row was marked active before it was known whether there is work: say how it is.
@@ -510,6 +531,18 @@ export class SessionHost {
 			if (this.#held.get(held.sessionId) !== held) return;
 			this.#log("on_settled_failed", { session: held.sessionId, error: String(error) });
 		}
+		if (call.kind === TASK_KIND) {
+			const { reason, detail } = outcome.status === "done" ? {} : outcome;
+			await settleTask(
+				this.#options.pool,
+				call.request_id,
+				outcome.status === "done"
+					? { status: "done", text: outcome.text }
+					: reason === "aborted"
+						? { status: "cancelled", reason }
+						: { status: "failed", reason: reason ?? "unknown", ...(detail === undefined ? {} : { detail }) },
+			);
+		}
 		await this.#options.pool.query("DELETE FROM pw_calls WHERE id = $1", [call.id]);
 	}
 
@@ -525,28 +558,51 @@ export class SessionHost {
 
 	/** Let go of sessions that had nothing to do for `idleMs`: their memory is freed, and a sleep's wake time stays. */
 	async #evictIdle(): Promise<void> {
-		const now = Date.now();
+		const idle = (held: Held) => !held.wake.active && held.queued.size === 0 && Date.now() - held.busyAt >= this.#idleMs;
 		for (const held of [...this.#held.values()]) {
-			if (held.wake.active || held.queued.size > 0 || held.asks > 0 || now - held.busyAt < this.#idleMs) continue;
-			await this.#release(held, "idle");
+			if (!idle(held)) continue;
+			await this.#cancelStray(held);
+			// An input whose run sleeps does not keep the session here. One that ended is still being seen to.
+			if (held.asks > (await this.#asleep(held)).length) continue;
+			if (this.#held.get(held.sessionId) === held && idle(held)) await this.#release(held, "idle");
 		}
+	}
+
+	/** The calls admitted here whose run has not ended: while the Harness is not active, those wait for something. */
+	async #asleep(held: Held): Promise<string[]> {
+		if (held.asks === 0) return [];
+		const open = new Set<number>((await held.harness.inspect(context)).submissions.map((submission) => submission.id));
+		return [...held.admitted].filter(([, submission]) => open.has(submission)).map(([call]) => call);
+	}
+
+	/** Cancel the tasks that tool calls of this session waited for and that no live call waits for any more. */
+	async #cancelStray(held: Held): Promise<void> {
+		const pool = this.#options.pool;
+		// Read before asking who is alive: a call is alive when it starts its task.
+		const waited = await pool.query<{ id: string; waiter: string }>("SELECT id, waiter FROM pw_work WHERE session_id = $1 AND status = 'working' AND waiter IS NOT NULL", [held.sessionId]);
+		if (waited.rows.length === 0) return;
+		const alive = new Set<number>((await held.harness.inspect(context)).tasks.map((task) => task.record.id));
+		for (const row of waited.rows) if (!alive.has(Number(row.waiter))) await settleTask(pool, row.id, { status: "cancelled", reason: "aborted" }, held);
 	}
 
 	async #release(held: Held, why: "idle" | "stopped"): Promise<void> {
 		const disposed = this.#drop(held, why);
 		await held.calls.catch(() => {});
+		// Let go, a session is claimed again for a stored call: not for these, whose run sleeps, but for what wakes it.
+		const asleep = why === "idle" ? await this.#asleep(held).catch(() => []) : [];
 		await held.harness.close(context).catch(() => {});
 		await held.writes;
 		// Before the claim is given up: until then no other server uses what the definition opened.
 		await disposed;
 		await this.#options.pool
 			// `active` as the Harness last said it: a call marks it true before it knows whether there is work.
-			.query("UPDATE pw_sessions SET owner = NULL, lease_until = NULL, active = $4 WHERE session_id = $1 AND owner = $2 AND epoch = $3", [
-				held.sessionId,
-				this.owner,
-				held.epoch,
-				held.wake.active,
-			])
+			.query(
+				`WITH freed AS (
+					UPDATE pw_sessions SET owner = NULL, lease_until = NULL, active = $4 WHERE session_id = $1 AND owner = $2 AND epoch = $3
+					RETURNING session_id)
+				 UPDATE pw_calls SET status = 'parked' WHERE id = ANY($5) AND status = 'pending' AND session_id IN (SELECT session_id FROM freed)`,
+				[held.sessionId, this.owner, held.epoch, held.wake.active, asleep],
+			)
 			.catch(() => {});
 		this.#log("released", { session: held.sessionId });
 	}

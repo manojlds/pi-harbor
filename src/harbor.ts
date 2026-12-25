@@ -7,7 +7,8 @@ import { ABORT_KIND, type AgentFactory, type Answer, ASK_KIND, CALLS_CHANNEL, DO
 import { removeSchedule, type Schedule, setSchedule } from "./schedules.ts";
 import { Notifier } from "./notify.ts";
 import type { Sandboxes } from "./sandbox.ts";
-import { deleteSession, migrate, prune } from "./storage.ts";
+import { deleteSessionTree, migrate, prune } from "./storage.ts";
+import { getTasks, listTasks, newTaskId, settleTask, startTask, type TaskInfo, type TaskOutcome, type TaskQuery, type TaskSpec } from "./tasks.ts";
 import type { TranscriptLine } from "./transcript.ts";
 
 export interface HarborOptions {
@@ -208,15 +209,16 @@ export class Harbor {
 		 * request in flight is not cancelled. Returns whether there was such a session.
 		 */
 		delete: async (id: string): Promise<boolean> => {
-			const found = await deleteSession(this.pool, id);
-			await this.#options.sandboxes?.destroy(id);
+			const { found, sessions } = await deleteSessionTree(this.pool, id);
+			for (const session of sessions) await this.#options.sandboxes?.destroy(session);
 			return found;
 		},
 		/** The sessions of `agent` that have work: a run going on, or an input or call not finished yet. */
 		busy: async (agent: string): Promise<string[]> => {
 			const found = await this.pool.query<{ session_id: string }>(
 				`SELECT session_id FROM pw_sessions s WHERE agent = $1
-				 AND (active OR EXISTS (SELECT 1 FROM pw_calls c WHERE c.session_id = s.session_id AND c.status = 'pending')) ORDER BY session_id`,
+				 AND (active OR EXISTS (SELECT 1 FROM pw_calls c WHERE c.session_id = s.session_id AND c.status IN ('pending', 'parked'))
+				      OR EXISTS (SELECT 1 FROM pw_work w WHERE w.session_id = s.session_id AND w.status = 'working' AND w.waiter IS NOT NULL)) ORDER BY session_id`,
 				[agent],
 			);
 			return found.rows.map((row) => row.session_id);
@@ -251,6 +253,75 @@ export class Harbor {
 		set: (id: string, schedule: Schedule): Promise<void> => setSchedule(this.pool, id, schedule),
 		remove: (id: string): Promise<void> => removeSchedule(this.pool, id),
 	};
+
+	/**
+	 * Work that outlives whoever started it: an agent's, in a session of its own, or an outside one (an approval, a
+	 * question, a job) that ends when someone says so here. Tools start tasks with `session.tasks` on what an agent's
+	 * factory gets. Nothing here checks who asks: the app does, before it calls.
+	 */
+	readonly tasks = {
+		/** Start one that no session waits for. With an `id`, starting it twice is harmless. `on` is the caller's own transaction. */
+		start: async (task: TaskSpec, options: { id?: string; on?: Sql } = {}): Promise<string> => {
+			const id = options.id ?? newTaskId();
+			await startTask(options.on ?? this.pool, task, { id });
+			if (options.on === undefined) this.#host?.kick();
+			return id;
+		},
+		get: async (id: string): Promise<TaskInfo | undefined> => (await getTasks(this.pool, [id])).get(id),
+		/** Newest first; with `under`, everything a session's work started, however deep: what a page about it shows. */
+		list: (query: TaskQuery = {}): Promise<TaskInfo[]> => listTasks(this.pool, query),
+		/** End an outside task with its result. Returns false if it had ended already. */
+		complete: async (id: string, value: JsonValue = null): Promise<boolean> => {
+			await this.#outside(id);
+			return this.#end(id, { status: "done", text: typeof value === "string" ? value : JSON.stringify(value), value });
+		},
+		/** End an outside task as failed. Returns false if it had ended already. */
+		fail: async (id: string, reason: string): Promise<boolean> => {
+			await this.#outside(id);
+			return this.#end(id, { status: "failed", reason });
+		},
+		/** Let a held-back tool call run. `by` is kept with it. Returns false if it was decided already. */
+		approve: async (id: string, options: { by?: string } = {}): Promise<boolean> => {
+			await this.#outside(id, "approval");
+			return this.#end(id, { status: "done", text: "approved", value: { allow: true, ...options } });
+		},
+		/** Refuse a held-back tool call; the model is told `reason`. Returns false if it was decided already. */
+		deny: async (id: string, options: { by?: string; reason?: string } = {}): Promise<boolean> => {
+			await this.#outside(id, "approval");
+			return this.#end(id, { status: "done", text: "denied", value: { allow: false, ...options } });
+		},
+		/** Stop one, an agent's with all it started. Whoever waits for it is told. Returns false if it had ended already. */
+		cancel: (id: string, reason?: string): Promise<boolean> => this.#end(id, { status: "cancelled", ...(reason === undefined ? {} : { reason }) }),
+		/** Wait here for its end (default 10 minutes, then `CallTimeout`; the task goes on). */
+		wait: async (id: string, options: { timeoutMs?: number } = {}): Promise<TaskOutcome> => {
+			const deadline = Date.now() + (options.timeoutMs ?? 600_000);
+			for (;;) {
+				const announced = this.#announced(id);
+				const task = (await getTasks(this.pool, [id])).get(id);
+				const left = deadline - Date.now();
+				if (task === undefined || task.outcome !== undefined || left <= 0) {
+					await announced.within(0);
+					if (task === undefined) throw new Error(`No task ${id}`);
+					if (task.outcome !== undefined) return task.outcome;
+					throw new CallTimeout(`task ${id}`);
+				}
+				await announced.within(Math.min(left, 1000));
+			}
+		},
+	};
+
+	async #end(id: string, outcome: TaskOutcome): Promise<boolean> {
+		const ended = await settleTask(this.pool, id, outcome);
+		if (ended) this.#host?.kick();
+		return ended;
+	}
+
+	/** Only an agent's own run ends an agent's task, and only `approve` and `deny` an approval. */
+	async #outside(id: string, kind?: "approval"): Promise<void> {
+		const task = (await getTasks(this.pool, [id])).get(id);
+		if (task === undefined) throw new Error(`No task ${id}`);
+		if (task.agent !== undefined || (task.kind === "approval") !== (kind === "approval")) throw new Error(`Task ${id} is of kind ${task.kind}`);
+	}
 
 	async #store(sessionId: string, kind: string, input: unknown, requestId: string, on?: Sql): Promise<string> {
 		const stored = await (on ?? this.pool).query<{ id: string }>(
