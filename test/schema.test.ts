@@ -14,6 +14,8 @@ describe("schema", () => {
 		const url = new URL(DATABASE_URL);
 		url.pathname = `/${name}`;
 		const pool = new pg.Pool({ connectionString: url.toString() });
+		// Dropping the database may cut a connection that is still closing.
+		pool.on("error", () => {});
 		const version = async () => (await pool.query<{ version: number }>("SELECT version FROM pw_schema")).rows[0]?.version;
 		try {
 			await migrate(pool);

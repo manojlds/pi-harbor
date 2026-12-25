@@ -14,6 +14,11 @@ import type { TranscriptLine } from "./transcript.ts";
 export interface HarborOptions {
 	/** The Postgres every server of this harbor shares. */
 	readonly connectionString: string;
+	/**
+	 * The most Postgres connections this server opens for its work, besides one that listens. Default 10. All servers
+	 * together must stay under what the database allows.
+	 */
+	readonly maxConnections?: number;
 	/** A label for this server in logs and in `SessionInfo.owner`. */
 	readonly name: string;
 	/** How long a server's claim on a session stands without renewal. A dead server's sessions move after this. Default 10 s. */
@@ -130,7 +135,12 @@ export class Harbor {
 	constructor(options: HarborOptions) {
 		this.#options = options;
 		this.owner = `${options.name}:${randomUUID().slice(0, 8)}`;
-		this.pool = new pg.Pool({ connectionString: options.connectionString });
+		this.pool = new pg.Pool({ connectionString: options.connectionString, max: options.maxConnections ?? 10 });
+		// A connection that breaks says so here, and with nobody listening that ends the process. A query it breaks fails
+		// by itself, and the pool replaces the connection.
+		const lost = (error: Error) => options.log?.("connection_lost", { host: this.owner, error: String(error) });
+		this.pool.on("error", lost);
+		this.pool.on("connect", (client) => void client.on("error", lost));
 		this.blobs = options.blobs ?? postgresBlobs(this.pool);
 		this.#notifier = new Notifier(options.connectionString, options.log);
 		this.#feed = new JournalFeed({ pool: this.pool, notifier: this.#notifier });

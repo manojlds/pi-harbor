@@ -2,6 +2,8 @@ name: pi-harbor
 services:
   pg:
     image: postgres:17-alpine
+    # The test files run side by side, each with several servers.
+    command: ["postgres", "-c", "max_connections=400"]
     environment:
       POSTGRES_USER: harbor
       POSTGRES_PASSWORD: harbor

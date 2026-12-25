@@ -1,6 +1,6 @@
 {
 	"name": "pi-harbor",
-	"version": "0.3.0",
+	"version": "0.4.0",
 	"packageManager": "pnpm@12.10.1",
 	"type": "module",
 	"description": "Pi Durable sessions in one Postgres, driven by any number of servers",
@@ -73,7 +73,8 @@
 		"./ai/opencode-go": "./src/re/opencode-go.ts",
 		"./codemode": "./src/re/codemode.ts",
 		"./durable/codemode": "./src/re/durable-codemode.ts",
-		"./mcp": "./src/mcp.ts"
+		"./mcp": "./src/mcp.ts",
+		"./workflows": "./src/workflows.ts"
 	},
 	"publishConfig": {
 		"access": "public",
@@ -133,6 +134,10 @@
 			"./mcp": {
 				"types": "./dist/mcp.d.ts",
 				"default": "./dist/mcp.js"
+			},
+			"./workflows": {
+				"types": "./dist/workflows.d.ts",
+				"default": "./dist/workflows.js"
 			}
 		}
 	},

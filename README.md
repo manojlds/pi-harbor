@@ -141,6 +141,11 @@ partial answer every 100 ms, which is how finely a stream shows it (Durable's de
   tree with each approved call run once. Twelve such trees finish with every answer once while their server is killed
   four times. A session that waits is let go and not claimed again until something wakes it.
 
+- 120 sessions deleted while they and the agents they started are at work: no error, no deadlock, nothing left behind.
+- A server whose Postgres connections are cut again and again lives on, and its work finishes. A call that ends while
+  the server is reading which calls wait is not run a second time.
+- Workflow scripts: agents run side by side and in turn within their limits; a script whose servers are killed four times
+  over finishes with every agent run once; stopping its session stops them, and queued ones never start.
 - MCP, with the SDK's own client: a task is started through one server and its answer read from another; a question from
   an agent two levels down is answered; another user cannot see, answer or cancel it; clients without Tasks, on both
   protocol versions, get answers, or an id to ask with.
@@ -187,11 +192,44 @@ execute: async (args, api, context) => {
   Cancelling a task that is running also drops the follow-ups queued behind it; cancelling a queued one drops only it.
 - Stopping a session cancels what it waits for, and so on down; background tasks go on. Deleting it deletes theirs.
 - `harbor.tasks.start(...)` starts one from outside a session, and `wait(id)` waits for its end.
-- Tasks nest at most 10 deep. There is no limit on how many run at once.
+- Tasks nest at most 10 deep. Without a `group` there is no limit on how many run at once.
 - A task whose agent no running server defines waits until one does.
 - An agent that is itself a task should not leave background tasks: its answer is given when its own run ends, and
   what arrives later goes to its session only.
 - pi-harbor does not check who approves or completes: the app must, before it calls.
+
+## Workflows the model writes
+
+With `workflows` from `pi-harbor/workflows` an agent handles work of several parts by writing a script: which agents to
+run, side by side or one after another, and what to make of their answers.
+
+```ts
+import { workflows } from "pi-harbor/workflows";
+
+harbor.defineAgent("lead", (session) => {
+	const registry = createRegistry();
+	registry.install(workflows(session, { agents: { researcher: "Finds and checks facts" }, maxRuns: 50, atOnce: 8 }));
+	return { models, registry, model };
+});
+```
+
+A script the model might write:
+
+```js
+const facts = await Promise.all(cities.map((city) => tools.run_agent({ agent: "researcher", task: `Population of ${city}?` })));
+const unit = await tools.ask_user({ question: "In thousands or millions?" });
+text(await tools.run_agent({ agent: "researcher", task: `Make a table in ${unit} of: ${facts.join("; ")}` }));
+```
+
+- It is Pi Durable's code mode: scripts run in a sandbox without network or files, reach only the agent's own tools,
+  and go on where they were after a restart. While one waits, nothing runs for it and its session is let go.
+- `maxRuns` is how many agents one script may start, `atOnce` how many run together; the others wait their turn, shown
+  as `queued` by `harbor.tasks.list()`. Your own tools can use the same limits: `session.tasks.run(api, tasks, context, { group })`.
+- Agents a script no longer waits for when it ends are cancelled. `approvals` holds a script's calls as it does others.
+- `questionTool(session)` from `pi-harbor` is the `ask_user` tool by itself.
+- The limits are per script, not per session or harbor: an agent may write another script. Limit its turns with `maxTurns`.
+- An agent run returns text, not checked data. A script a restart finds after pi-harbor's Pi packages changed fails
+  rather than going on differently, so let scripts end before an upgrade if that matters.
 
 ## Agents over MCP
 

@@ -8,7 +8,7 @@ import { alarmAt } from "./alarm.ts";
 import { deliverDue } from "./schedules.ts";
 import { type Also, type Committer as Commits, commitWith, PgStorage } from "./pg-storage.ts";
 import { EFFECT_KIND } from "./storage.ts";
-import { type HeldTasks, heldTasks, settleTask, TaskSettled } from "./tasks.ts";
+import { type HeldTasks, heldTasks, settleTask, startHeld, TaskSettled } from "./tasks.ts";
 import { textOf } from "./transcript.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -172,12 +172,16 @@ type Held = {
 	busyAt: number;
 	/** The writes of its wake state, in order. */
 	writes: Promise<void>;
+	/** The last of them failed: the row does not say how the session is. */
+	unsaid: boolean;
 	/** Fires at its earliest sleep's end. With `onWake`, the Harness arms no timer of its own. */
 	alarm?: () => void;
 	/** Its calls, run one at a time in the order they were stored. */
 	calls: Promise<void>;
 	/** The calls queued or running here, by id. */
 	readonly queued: Set<string>;
+	/** The calls that ended here since the waiting ones were last asked for: an answer read before that still names them. */
+	readonly ended: Set<string>;
 	/** The asks admitted here whose answer is awaited. */
 	asks: number;
 	/** The asks admitted here, by call id, with their submission: pending in the table until answered, and not to be queued again. */
@@ -186,6 +190,8 @@ type Held = {
 
 /** `onInput` threw: the input was not admitted and will not be. */
 class InputRefused extends Error {}
+/** A call ended and that could not be stored: it stays pending. */
+class SettleFailed extends Error {}
 
 type CallRow = { id: string; session_id: string; request_id: string; kind: string; input: string };
 
@@ -253,20 +259,27 @@ export class SessionHost {
 
 	async #runPass(): Promise<void> {
 		await this.#renew();
+		// Said again until it is stored: others claim a dead server's sessions by it.
+		for (const held of this.#held.values()) if (held.unsaid) this.#onWake(held, held.harness.wake());
 		await this.#claim();
 		await this.#queueCalls();
 		await this.#evictIdle();
+		if ((await startHeld(this.#options.pool)) > 0) this.kick();
 		if ((await deliverDue(this.#options.pool)) > 0) this.kick();
 	}
 
 	/** Extend the claims; a session whose claim is gone (this server was too slow, or someone took it) is dropped. */
 	async #renew(): Promise<void> {
 		if (this.#held.size === 0) return;
-		const renewed = await this.#options.pool.query<{ session_id: string; epoch: string }>(
+		// A row someone has locked, a commit or a delete, is passed over and renewed on a later pass: waiting for it with
+		// others locked is how servers and deletes would come to wait for each other. Nobody can claim it meanwhile either.
+		const mine = [...this.#held.keys()];
+		await this.#options.pool.query(
 			`UPDATE pw_sessions SET lease_until = now() + $2 * interval '1 millisecond'
-			 WHERE owner = $1 AND session_id = ANY($3) RETURNING session_id, epoch`,
-			[this.owner, this.#leaseMs, [...this.#held.keys()]],
+			 WHERE session_id IN (SELECT session_id FROM pw_sessions WHERE owner = $1 AND session_id = ANY($3) FOR NO KEY UPDATE SKIP LOCKED)`,
+			[this.owner, this.#leaseMs, mine],
 		);
+		const renewed = await this.#options.pool.query<{ session_id: string; epoch: string }>("SELECT session_id, epoch FROM pw_sessions WHERE owner = $1 AND session_id = ANY($2)", [this.owner, mine]);
 		const standing = new Map(renewed.rows.map((row) => [row.session_id, Number(row.epoch)]));
 		for (const held of [...this.#held.values()]) {
 			if (standing.get(held.sessionId) === held.epoch) continue;
@@ -345,8 +358,10 @@ export class SessionHost {
 				wake: early ?? harness.wake(),
 				busyAt: Date.now(),
 				writes: Promise.resolve(),
+				unsaid: false,
 				calls: Promise.resolve(),
 				queued: new Set(),
+				ended: new Set(),
 				asks: 0,
 				admitted: new Map(),
 			};
@@ -392,14 +407,20 @@ export class SessionHost {
 				),
 			)
 			.then(
-				() => {},
-				(error) => this.#log("wake_write_failed", { session: held.sessionId, error: String(error) }),
+				() => {
+					held.unsaid = false;
+				},
+				(error) => {
+					held.unsaid = true;
+					this.#log("wake_write_failed", { session: held.sessionId, error: String(error) });
+				},
 			);
 	}
 
 	/** Queue the calls stored for the sessions held here, oldest first, each session's on its own line. */
 	async #queueCalls(): Promise<void> {
 		if (this.#held.size === 0) return;
+		for (const held of this.#held.values()) held.ended.clear();
 		const waiting = await this.#options.pool.query<CallRow>(
 			`SELECT id, session_id, request_id, kind, input FROM pw_calls
 			 WHERE session_id = ANY($1) AND status = 'pending' ORDER BY id`,
@@ -407,10 +428,13 @@ export class SessionHost {
 		);
 		for (const row of waiting.rows) {
 			const held = this.#held.get(row.session_id);
-			if (held === undefined || held.queued.has(row.id) || held.admitted.has(row.id)) continue;
+			if (held === undefined || held.queued.has(row.id) || held.admitted.has(row.id) || held.ended.has(row.id)) continue;
 			held.queued.add(row.id);
 			held.busyAt = Date.now();
-			held.calls = held.calls.then(() => this.#run(held, row)).finally(() => held.queued.delete(row.id));
+			held.calls = held.calls.then(() => this.#run(held, row)).finally(() => {
+				held.ended.add(row.id);
+				held.queued.delete(row.id);
+			});
 		}
 	}
 
@@ -476,8 +500,11 @@ export class SessionHost {
 						// The Harness closed or failed under the wait: the call stays for the next owner.
 						() => {},
 					)
-					// It stays stored, and is seen to again when the session is next claimed.
-					.catch((error) => this.#log("settle_failed", { session: held.sessionId, error: String(error) }))
+					// It stays stored, and the next pass takes it up again: its submission is found, ended, and settled.
+					.catch((error) => {
+						held.admitted.delete(call.id);
+						this.#log("settle_failed", { session: held.sessionId, error: String(error) });
+					})
 					.finally(() => {
 						held.asks--;
 						held.busyAt = Date.now();
@@ -492,11 +519,12 @@ export class SessionHost {
 			);
 			await this.#settle(call.id, "done", result ?? null);
 		} catch (error) {
+			if (error instanceof SettleFailed) return;
 			// A session lost meanwhile failed for that reason: the call stays pending for whoever holds it now.
 			if (this.#held.get(held.sessionId) !== held) return;
 			this.#log("call_failed", { session: held.sessionId, kind: call.kind, error: String(error) });
 			if (error instanceof InputRefused) await this.#settled(held, call, { status: "unanswered", reason: "refused", detail: error.message }).catch(() => {});
-			if (![INPUT_KIND, ASK_KIND, TASK_KIND, SIGNAL_KIND].includes(call.kind)) await this.#settle(call.id, "failed", String((error as Error).message ?? error));
+			if (![INPUT_KIND, ASK_KIND, TASK_KIND, SIGNAL_KIND].includes(call.kind)) await this.#settle(call.id, "failed", String((error as Error).message ?? error)).catch(() => {});
 		} finally {
 			held.busyAt = Date.now();
 			// The row was marked active before it was known whether there is work: say how it is.
@@ -551,13 +579,21 @@ export class SessionHost {
 	}
 
 	async #settle(id: string, status: "done" | "failed", result: unknown): Promise<void> {
-		await this.#options.pool
-			.query(
-				`WITH settled AS (UPDATE pw_calls SET status = $2, result = $3 WHERE id = $1 AND status = 'pending' RETURNING id)
-				 SELECT pg_notify('${DONE_CHANNEL}', id::text) FROM settled`,
-				[id, status, JSON.stringify(result)],
-			)
-			.catch((error) => this.#log("settle_failed", { call: id, error: String(error) }));
+		for (let tries = 1; ; tries++) {
+			try {
+				await this.#options.pool.query(
+					`WITH settled AS (UPDATE pw_calls SET status = $2, result = $3 WHERE id = $1 AND status = 'pending' RETURNING id)
+					 SELECT pg_notify('${DONE_CHANNEL}', id::text) FROM settled`,
+					[id, status, JSON.stringify(result)],
+				);
+				return;
+			} catch (error) {
+				this.#log("settle_failed", { call: id, error: String(error) });
+				// Tried again here first: a call left unsettled is run again.
+				if (tries === 5) throw new SettleFailed(`Call ${id} could not be settled`, { cause: error });
+				await new Promise((resolve) => setTimeout(resolve, 50 * 2 ** tries));
+			}
+		}
 	}
 
 	/** Let go of sessions that had nothing to do for `idleMs`: their memory is freed, and a sleep's wake time stays. */
@@ -583,7 +619,7 @@ export class SessionHost {
 	async #cancelStray(held: Held): Promise<void> {
 		const pool = this.#options.pool;
 		// Read before asking who is alive: a call is alive when it starts its task.
-		const waited = await pool.query<{ id: string; waiter: string }>("SELECT id, waiter FROM pw_work WHERE session_id = $1 AND status = 'working' AND waiter IS NOT NULL", [held.sessionId]);
+		const waited = await pool.query<{ id: string; waiter: string }>("SELECT id, waiter FROM pw_work WHERE session_id = $1 AND status = 'working' AND waiter IS NOT NULL ORDER BY held DESC", [held.sessionId]);
 		if (waited.rows.length === 0) return;
 		const alive = new Set<number>((await held.harness.inspect(context)).tasks.map((task) => task.record.id));
 		for (const row of waited.rows) if (!alive.has(Number(row.waiter))) await settleTask(pool, row.id, { status: "cancelled", reason: "aborted" }, held);

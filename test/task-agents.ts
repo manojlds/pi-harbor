@@ -3,12 +3,14 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 import { createRegistry, defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { obj, str } from "@earendil-works/pi-schema";
 import { approvals, delegateTool, type Harbor } from "../src/index.ts";
+import { workflows } from "../src/workflows.ts";
 import { textOf } from "../src/transcript.ts";
 
 /**
  * Agents for the task tests, `lead` and `worker`, alike but for `onSettled`, with a scripted model. An input is commands
  * separated by `;`, each a tool call of one turn: `delegate <agent> <task, with , for ;>`, `background <agent> <task>`,
- * `danger <text>`, `question <text>`, `hang`. `recall` lists all inputs so far. Anything else is echoed.
+ * `danger <text>`, `question <text>`, `hang`. `recall` lists all inputs so far.
+ * `script <code>` runs a workflow script, in which PREFIX is the agents' prefix. Anything else is echoed.
  */
 function models(prefix: string) {
 	const faux = fauxProvider({ provider: "faux", api: "faux-tasks", models: [{ id: "m" }] });
@@ -21,6 +23,7 @@ function models(prefix: string) {
 		}
 		if (results.length > 0) return fauxAssistantMessage(`got: ${results.join(" + ")}`);
 		const input = textOf(request.messages.at(-1)?.content);
+		if (input.startsWith("script ")) return fauxAssistantMessage([fauxToolCall("codemode", { code: input.slice(7).replaceAll("PREFIX", prefix) })], { stopReason: "toolUse" });
 		if (input === "recall") return fauxAssistantMessage(`you said: ${request.messages.filter((message) => message.role === "user").map((message) => textOf(message.content)).join(" | ")}`);
 		const calls = input.split(";").flatMap((command) => {
 			const [name, ...rest] = command.trim().split(/\s+/);
@@ -77,6 +80,7 @@ export function defineTaskAgents(harbor: Harbor, prefix: string, onSettled: (ses
 			const registry = createRegistry();
 			registry.install(defineExtension({ name: "tasks-test", tools: [danger, question, hang, delegate] }));
 			registry.install(approvals(session, { needs: ({ name }) => (name === "danger" ? "it is dangerous" : false) }));
+			registry.install(workflows(session, { agents: { [`${prefix}worker`]: "works" }, maxRuns: 12, atOnce: 3 }));
 			return {
 				models: models(prefix),
 				registry,

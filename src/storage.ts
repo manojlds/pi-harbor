@@ -103,6 +103,10 @@ const MIGRATIONS: readonly string[] = [
 	`ALTER TABLE pw_work ADD COLUMN IF NOT EXISTS runs_in text;
 	 UPDATE pw_work SET runs_in = id WHERE agent IS NOT NULL AND runs_in IS NULL;
 	 CREATE INDEX IF NOT EXISTS pw_work_runs_in ON pw_work (runs_in);`,
+	// Tasks of which only so many run at once: the others are held until one ends.
+	`ALTER TABLE pw_work ADD COLUMN IF NOT EXISTS group_id text, ADD COLUMN IF NOT EXISTS at_once integer, ADD COLUMN IF NOT EXISTS held boolean NOT NULL DEFAULT false;
+	 CREATE INDEX IF NOT EXISTS pw_work_group ON pw_work (group_id) WHERE group_id IS NOT NULL;
+	 CREATE INDEX IF NOT EXISTS pw_work_held ON pw_work (group_id) WHERE held AND status = 'working';`,
 ];
 
 /** The schema version this code reads and writes: the number of steps in its history. */
@@ -149,22 +153,33 @@ export async function deleteSession(pool: Pool, sessionId: string): Promise<bool
 
 /** `deleteSession`, saying which sessions went: it and those of the tasks it started, and theirs. */
 export async function deleteSessionTree(pool: Pool, sessionId: string): Promise<{ found: boolean; sessions: string[] }> {
+	for (let tries = 1; ; tries++) {
+		try {
+			return await deleteTreeOnce(pool, sessionId);
+		} catch (error) {
+			// Servers renew and drop their sessions' claims meanwhile, several at a time. Nothing was deleted: again.
+			if ((error as { code?: string }).code !== DEADLOCK || tries === 5) throw error;
+		}
+	}
+}
+
+async function deleteTreeOnce(pool: Pool, sessionId: string): Promise<{ found: boolean; sessions: string[] }> {
 	const client = await pool.connect();
 	try {
 		await client.query("BEGIN");
-		// First, and locked: a commit in flight under the claim either landed before this or finds no claim.
-		const claim = await client.query("DELETE FROM pw_sessions WHERE session_id = $1", [sessionId]);
+		// Locked first, then asked what it started: a locked session starts no more. The same for each session found.
+		const sessions: string[] = [];
+		for (let next = [sessionId]; next.length > 0; ) {
+			// In the order a commit locks them, or the two could wait for each other. A commit in flight either landed
+			// before this or finds no session.
+			await client.query("SELECT 1 FROM pw_meta WHERE session_id = ANY($1) ORDER BY session_id FOR UPDATE", [next]);
+			await client.query("SELECT 1 FROM pw_sessions WHERE session_id = ANY($1) ORDER BY session_id FOR UPDATE", [next]);
+			sessions.push(...next);
+			const started = await client.query<{ id: string }>("SELECT id FROM pw_work WHERE session_id = ANY($1) AND runs_in = id AND NOT id = ANY($2)", [next, sessions]);
+			next = started.rows.map((row) => row.id);
+		}
+		const claim = await client.query("DELETE FROM pw_sessions WHERE session_id = ANY($1)", [sessions]);
 		let found = claim.rowCount !== 0;
-		const tree = await client.query<{ id: string }>(
-			`WITH RECURSIVE tree AS (
-				SELECT id FROM pw_work WHERE session_id = $1 AND runs_in = id
-				UNION SELECT w.id FROM pw_work w JOIN tree t ON w.session_id = t.id WHERE w.runs_in = w.id)
-			 SELECT id FROM tree WHERE id <> $1`,
-			[sessionId],
-		);
-		const below = tree.rows.map((row) => row.id);
-		if (below.length > 0) await client.query("DELETE FROM pw_sessions WHERE session_id = ANY($1)", [below]);
-		const sessions = [sessionId, ...below];
 		const running = await client.query<{ id: string }>("SELECT id FROM pw_work WHERE runs_in = ANY($1) AND status = 'working'", [sessions]);
 		for (const { id } of running.rows) await settleTask(client, id, { status: "failed", reason: "deleted" });
 		for (const table of SESSION_TABLES) {
@@ -210,6 +225,7 @@ export async function claimSession(pool: Pool, sessionId: string, agent: string,
 
 const REPLAY_PAGE = 500;
 const UNIQUE_VIOLATION = "23505";
+const DEADLOCK = "40P01";
 /** The channel a commit is announced on, as `<session id>:<newest seq>`: what `JournalFeed` listens to. */
 export const JOURNAL_CHANNEL = "pw_journal";
 const ROWS = "SELECT $1, u.seq, u.writes FROM unnest($2::bigint[], $3::text[]) AS u(seq, writes)";

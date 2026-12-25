@@ -15,6 +15,8 @@ export {
 	delegateTool,
 	type HeldTasks,
 	type OutsideTask,
+	questionTool,
+	type TaskGroup,
 	type Park,
 	type TaskInfo,
 	type TaskOutcome,
