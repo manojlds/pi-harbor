@@ -17,6 +17,11 @@ export interface WorldOptions {
 	readonly name: string;
 	/** How long a server's claim on a session stands without renewal. A dead server's sessions move after this. Default 10 s. */
 	readonly leaseMs?: number;
+	/**
+	 * This is the only server that runs its agents: what an earlier process of it left claimed is taken at `start()`,
+	 * not a lease later. If another one is running after all, it is refused at its next commit.
+	 */
+	readonly sole?: boolean;
 	/** How often this server renews its claims and looks for sessions to take. Default 500 ms. */
 	readonly pollMs?: number;
 	/** How long a session with nothing to do stays open on a server before it is let go. Default 30 s. */
@@ -149,6 +154,7 @@ export class World {
 	/** Make the tables if needed, and start running sessions and hearing changes. */
 	async start(): Promise<void> {
 		await migrate(this.pool);
+		if (this.#options.sole) await this.pool.query("UPDATE pw_sessions SET lease_until = NULL, owner = NULL WHERE agent = ANY($1) AND owner IS NOT NULL", [[...this.#agents.keys()]]);
 		await this.#notifier.start();
 		this.#feed.start();
 		this.#host = new SessionHost({

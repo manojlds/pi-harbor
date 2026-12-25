@@ -173,6 +173,20 @@ describe("turns", { timeout: 20_000 }, () => {
 		expect((await session.transcript()).map((line) => line.kind)).not.toContain("pw.effect");
 	});
 
+	it("a server that is the only one takes what its last process held at once", async () => {
+		const agent = `sole-${newSessionId()}`;
+		const pool = await testPool();
+		await pool.query("INSERT INTO pw_sessions (session_id, agent, owner, epoch, lease_until) VALUES ($1, $1, 'gone', 3, now() + interval '1 hour')", [agent]);
+		const answered: string[] = [];
+		const sole = createWorld({ connectionString: DATABASE_URL, name: "sole", pollMs: 50, sole: true });
+		sole.defineAgent(agent, { models: models(), registry: createRegistry(), model: { provider: "faux", modelId: "small" }, onSettled: (_context, outcome) => void answered.push(outcome.status) });
+		await sole.start();
+		await sole.sessions.get(agent).send("hello");
+		await until("an answer", () => answered.length === 1);
+		expect(answered).toEqual(["done"]);
+		await sole.stop();
+	});
+
 	it("a watch shows child conversations too, and one started later catches up", async () => {
 		const session = await world.sessions.create("turns", { id: newSessionId() });
 		let told = 0;
