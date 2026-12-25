@@ -30,7 +30,7 @@ function models(prefix: string) {
 			if (name === "delegate" || name === "background") {
 				return [fauxToolCall("delegate", { agent: `${prefix}${rest[0]}`, task: rest.slice(1).join(" ").replaceAll(",", ";"), ...(name === "background" ? { background: true } : {}) })];
 			}
-			if (name === "danger" || name === "question" || name === "hang") return [fauxToolCall(name, { text: rest.join(" ") })];
+			if (name === "danger" || name === "question" || name === "hang" || name === "slow") return [fauxToolCall(name, { text: rest.join(" ") })];
 			return [];
 		});
 		return calls.length > 0 ? fauxAssistantMessage(calls, { stopReason: "toolUse" }) : fauxAssistantMessage(`echo: ${input}`);
@@ -78,10 +78,11 @@ export function defineTaskAgents(harbor: Harbor, prefix: string, onSettled: (ses
 			});
 			const slow = defineTool({
 				name: "slow",
-				description: "Takes as many ms as text says",
+				description: "Takes as many ms as text says, and keeps a row of each time it got to its end",
 				parameters,
 				execute: async (args) => {
-					await new Promise((resolve) => setTimeout(resolve, Number(args.text)));
+					await new Promise((resolve) => setTimeout(resolve, Number.parseInt(args.text, 10)));
+					await harbor.pool.query("INSERT INTO test_danger VALUES ($1, $2)", [session.id, args.text]);
 					return { output: [{ type: "text", text: `slept ${args.text}` }] };
 				},
 			});

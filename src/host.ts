@@ -5,6 +5,7 @@ import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { Pool } from "pg";
 import { alarmAt } from "./alarm.ts";
+import { Gate } from "./gate.ts";
 import { deliverDue } from "./schedules.ts";
 import { type Also, type Committer as Commits, commitWith, PgStorage } from "./pg-storage.ts";
 import { EFFECT_KIND } from "./storage.ts";
@@ -156,6 +157,8 @@ export interface HostOptions {
 	readonly pollMs?: number;
 	/** How long a session with nothing to do stays open here before it is let go. Default 30 s. */
 	readonly idleMs?: number;
+	/** The most sessions held here at once. Default: no limit. */
+	readonly maxSessions?: number;
 	/** At most this many sessions claimed per pass. Default 20. */
 	readonly claimBatch?: number;
 	readonly log?: (event: string, fields: Record<string, unknown>) => void;
@@ -166,6 +169,7 @@ type Held = {
 	readonly agent: AgentDefinition;
 	readonly epoch: number;
 	readonly harness: Harness;
+	readonly gate: Gate;
 	readonly root: Conversation;
 	wake: Wake;
 	/** When it last had something to do, on this server's clock. */
@@ -193,6 +197,10 @@ class InputRefused extends Error {}
 /** A call ended and that could not be stored: it stays pending. */
 class SettleFailed extends Error {}
 
+/** That session `c` has work a server could do now, and none is on it. */
+export const WAITING = `(c.owner IS NULL OR c.lease_until < now()) AND (c.active OR c.wake_at <= now()
+	OR EXISTS (SELECT 1 FROM pw_calls i WHERE i.session_id = c.session_id AND i.status = 'pending'))`;
+
 type CallRow = { id: string; session_id: string; request_id: string; kind: string; input: string };
 
 /**
@@ -212,6 +220,8 @@ export class SessionHost {
 	#pass: Promise<void> | undefined;
 	#again = false;
 	#stopped = false;
+	/** Takes no more sessions, and lets those it has go between two of their steps. */
+	#draining = false;
 
 	constructor(options: HostOptions) {
 		this.#options = options;
@@ -244,12 +254,45 @@ export class SessionHost {
 			});
 	}
 
-	/** Close every session held here and give them up, so another server continues them at once. */
-	async stop(): Promise<void> {
+	/**
+	 * Close every session held here and give them up, so another server continues them at once. With `drainMs`, each is
+	 * given up once the model requests and tool calls it has under way ended, or after that long all the same.
+	 */
+	async stop(options: { drainMs?: number } = {}): Promise<void> {
+		if (options.drainMs !== undefined && options.drainMs > 0 && !this.#stopped) await this.#drain(options.drainMs);
 		this.#stopped = true;
 		clearInterval(this.#timer);
 		await this.#pass;
-		for (const held of [...this.#held.values()]) await this.#release(held, "stopped");
+		await Promise.all([...this.#held.values()].map((held) => this.#release(held, "stopped")));
+	}
+
+	/** Meanwhile passes go on, without claiming: the claims stay renewed, and an abort still arrives. */
+	async #drain(ms: number): Promise<void> {
+		const deadline = Date.now() + ms;
+		this.#draining = true;
+		for (const held of this.#held.values()) held.gate.close();
+		await this.#pass; // it may be opening more
+		while (this.#held.size > 0 && Date.now() < deadline) {
+			await Promise.all(
+				[...this.#held.values()].map(async (held) => {
+					if ((await this.#between(held)) && this.#held.get(held.sessionId) === held) await this.#release(held, "stopped");
+				}),
+			);
+			if (this.#held.size > 0) await new Promise((resolve) => setTimeout(resolve, Math.min(50, Math.max(0, deadline - Date.now()))));
+		}
+		if (this.#held.size > 0) this.#log("drain_timeout", { sessions: this.held() });
+	}
+
+	/** Whether nothing of the session is under way: all that could run is held at its gate. */
+	async #between(held: Held): Promise<boolean> {
+		if (held.queued.size > 0) return false;
+		try {
+			const { tasks } = await held.harness.inspect(context);
+			if (tasks.some(({ record, state }) => (state.kind === "running" || state.kind === "pending") && !held.gate.holds(record.id))) return false;
+			return held.asks <= (await this.#asleep(held)).length && held.queued.size === 0;
+		} catch {
+			return true; // closed or failed: there is nothing to wait for
+		}
 	}
 
 	/** The sessions this server holds now. */
@@ -261,8 +304,9 @@ export class SessionHost {
 		await this.#renew();
 		// Said again until it is stored: others claim a dead server's sessions by it.
 		for (const held of this.#held.values()) if (held.unsaid) this.#onWake(held, held.harness.wake());
-		await this.#claim();
+		if (!this.#draining) await this.#claim();
 		await this.#queueCalls();
+		if (this.#draining) return;
 		await this.#evictIdle();
 		if ((await startHeld(this.#options.pool)) > 0) this.kick();
 		if ((await deliverDue(this.#options.pool)) > 0) this.kick();
@@ -289,19 +333,21 @@ export class SessionHost {
 		}
 	}
 
-	/** Claim sessions of this server's agents that have work (a run, a due sleep, a call) and no live owner. */
+	/**
+	 * Claim sessions of this server's agents that have work (a run, a due sleep, a call) and no live owner, as many as
+	 * there is room for: work a server left first, then what waits longest.
+	 */
 	async #claim(): Promise<void> {
+		const room = Math.min(this.#options.claimBatch ?? 20, this.#room());
+		if (room <= 0) return;
 		const claimed = await this.#options.pool.query<{ session_id: string; agent: string; epoch: string }>(
 			`UPDATE pw_sessions s SET owner = $1, epoch = s.epoch + 1, lease_until = now() + $2 * interval '1 millisecond'
 			 WHERE s.session_id IN (
 				SELECT c.session_id FROM pw_sessions c
-				WHERE (c.owner IS NULL OR c.lease_until < now())
-				  AND c.agent = ANY($4)
-				  AND (c.active OR c.wake_at <= now()
-				       OR EXISTS (SELECT 1 FROM pw_calls i WHERE i.session_id = c.session_id AND i.status = 'pending'))
-				ORDER BY c.session_id LIMIT $3 FOR UPDATE SKIP LOCKED)
+				WHERE c.agent = ANY($4) AND ${WAITING}
+				ORDER BY c.active DESC, (SELECT min(i.id) FROM pw_calls i WHERE i.session_id = c.session_id AND i.status = 'pending') NULLS FIRST, c.session_id LIMIT $3 FOR UPDATE SKIP LOCKED)
 			 RETURNING s.session_id, s.agent, s.epoch`,
-			[this.owner, this.#leaseMs, this.#options.claimBatch ?? 20, [...this.#options.agents.keys()]],
+			[this.owner, this.#leaseMs, room, [...this.#options.agents.keys()]],
 		);
 		await Promise.all(claimed.rows.map((row) => this.#open(row.session_id, row.agent, Number(row.epoch))));
 	}
@@ -325,6 +371,7 @@ export class SessionHost {
 					),
 				commit: (through, change, within, options) => commitWith(storage, through, change, within ?? context, options),
 			};
+			const gate = new Gate();
 			const agent = typeof factory === "function" ? await factory(session) : factory;
 			let held: Held | undefined;
 			let early: Wake | undefined;
@@ -332,7 +379,7 @@ export class SessionHost {
 				storage,
 				{
 					models: agent.models,
-					registry: agent.registry,
+					registry: gate.guard(agent.registry),
 					settings: agent.settings,
 					env: agent.env,
 					onWake: (wake) => {
@@ -354,6 +401,7 @@ export class SessionHost {
 				agent,
 				epoch,
 				harness,
+				gate,
 				root,
 				wake: early ?? harness.wake(),
 				busyAt: Date.now(),
@@ -366,6 +414,7 @@ export class SessionHost {
 				admitted: new Map(),
 			};
 			this.#held.set(sessionId, held);
+			if (this.#draining) gate.close();
 			this.#onWake(held, harness.wake());
 			harness.resume(); // work a dead server left, and due sleeps
 			this.#log("claimed", { session: sessionId, epoch, seq: storage.lastSeq });
@@ -596,9 +645,20 @@ export class SessionHost {
 		}
 	}
 
-	/** Let go of sessions that had nothing to do for `idleMs`: their memory is freed, and a sleep's wake time stays. */
+	#room(): number {
+		return (this.#options.maxSessions ?? Number.POSITIVE_INFINITY) - this.#held.size;
+	}
+
+	/**
+	 * Let go of sessions that had nothing to do for `idleMs`: their memory is freed, and a sleep's wake time stays. When
+	 * there is no room for work that waits, those that only wait themselves go at once.
+	 */
 	async #evictIdle(): Promise<void> {
-		const idle = (held: Held) => !held.wake.active && held.queued.size === 0 && Date.now() - held.busyAt >= this.#idleMs;
+		const crowded =
+			this.#room() <= 0 &&
+			(await this.#options.pool.query(`SELECT 1 FROM pw_sessions c WHERE c.agent = ANY($1) AND ${WAITING} LIMIT 1`, [[...this.#options.agents.keys()]])).rows.length > 0;
+		const after = crowded ? 0 : this.#idleMs;
+		const idle = (held: Held) => !held.wake.active && held.queued.size === 0 && Date.now() - held.busyAt >= after;
 		for (const held of [...this.#held.values()]) {
 			if (!idle(held)) continue;
 			await this.#cancelStray(held);
@@ -606,6 +666,7 @@ export class SessionHost {
 			if (held.asks > (await this.#asleep(held)).length) continue;
 			if (this.#held.get(held.sessionId) === held && idle(held)) await this.#release(held, "idle");
 		}
+		if (crowded && this.#room() > 0) this.kick();
 	}
 
 	/** The calls admitted here whose run has not ended: while the Harness is not active, those wait for something. */

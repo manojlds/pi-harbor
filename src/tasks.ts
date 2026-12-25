@@ -383,26 +383,30 @@ export function delegateTool(
 		readonly agents: Readonly<Record<string, string>>;
 		/** Default `delegate`. */
 		readonly name?: string;
-		/** Let the model choose to go on without the answer, which then arrives as a message. Default false. */
-		readonly background?: boolean;
+		/**
+		 * Whether the agent goes on without the answer, which then arrives as a message: if the model chooses to (`true`),
+		 * or always, so that whoever chats with it never waits for the work. Default false.
+		 */
+		readonly background?: boolean | "always";
 		readonly timeoutMs?: number;
 	},
 ) {
 	const names = Object.keys(options.agents);
 	if (names.length === 0) throw new Error("delegateTool needs at least one agent");
 	const list = names.map((name) => `- ${name}: ${options.agents[name]}`).join("\n");
+	const always = options.background === "always";
 	return defineTool({
 		name: options.name ?? "delegate",
-		description: `Give a task to another agent and get its answer. It sees only what you write, so include everything it needs. Agents:\n${list}`,
+		description: `Give a task to another agent${always ? ", which works on it in the background: go on meanwhile, its answer arrives later as a message" : " and get its answer"}. It sees only what you write, so include everything it needs. Agents:\n${list}`,
 		parameters: obj({
 			agent: oneOf(names),
 			task: str(),
-			...(options.background ? { background: opt(bool({ description: "Go on without waiting; the answer arrives later as a message" })) } : {}),
+			...(options.background === true ? { background: opt(bool({ description: "Go on without waiting; the answer arrives later as a message" })) } : {}),
 		}),
 		replay: "safe",
 		execute: async (args, api, context) => {
 			const { agent, task, background } = args as { agent: string; task: string; background?: boolean };
-			if (background === true) {
+			if (always || background === true) {
 				await session.tasks.background(api, "background", { agent, content: task });
 				return { output: [{ type: "text", text: `${agent} is working on it in the background. Its answer will arrive as a message.` }] };
 			}

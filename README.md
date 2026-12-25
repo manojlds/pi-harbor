@@ -141,6 +141,8 @@ partial answer every 100 ms, which is how finely a stream shows it (Durable's de
   tree with each approved call run once. Twelve such trees finish with every answer once while their server is killed
   four times. A session that waits is let go and not claimed again until something wakes it.
 
+- A server with `maxSessions` never holds more; stopping one with `drainMs` cuts off no call and none runs twice; a workflow
+  started from a chat runs on the task servers alone while the chat answers.
 - 120 sessions deleted while they and the agents they started are at work: no error, no deadlock, nothing left behind.
 - A server whose Postgres connections are cut again and again lives on, and its work finishes. A call that ends while
   the server is reading which calls wait is not run a second time.
@@ -234,6 +236,38 @@ text(await tools.run_agent({ agent: "researcher", task: `Make a table in ${unit}
 - The limits are per script, not per session or harbor: an agent may write another script. Limit its turns with `maxTurns`.
 - An agent run returns text, not checked data. A script a restart finds after pi-harbor's Pi packages changed fails
   rather than going on differently, so let scripts end before an upgrade if that matters.
+
+## Chat servers and task servers
+
+A server runs only the agents it defines, so long work can have servers of its own, on the same Postgres:
+
+```ts
+// chat servers: small, always up
+harbor.defineAgent("chat", (session) => {
+	const registry = createRegistry();
+	registry.install(defineExtension({ name: "work", tools: [delegateTool(session, { agents: { lead: "Handles long or many-part work" }, background: "always" })] }));
+	return { models, registry, model };
+});
+
+// task servers: as many as there is work
+const harbor = createHarbor({ connectionString, name, maxSessions: 10 });
+harbor.defineAgent("lead", ...);       // with workflows(session, { agents: { researcher: "..." } })
+harbor.defineAgent("researcher", ...);
+await harbor.start();
+process.once("SIGTERM", () => void harbor.stop({ drainMs: 600_000 }).then(() => process.exit(0)));
+```
+
+- Give `workflows` to an agent of the task servers, not to the chat agent: a script runs in the session of the agent that
+  wrote it, and keeps that agent's turn open until it ends.
+- With `background: "always"` the chat's turn ends as soon as the work is handed over. No chat server holds anything for
+  it, the user can go on chatting, and the answer arrives as a message.
+- `maxSessions` is how many sessions a server works on at once. The rest wait, the oldest first. A session that waits for
+  its agents or for people gives its place up when others need it.
+- `stop({ drainMs })` takes no more sessions, holds new model requests and tool calls back, lets those under way end, and
+  hands each session over. Give the process at least that long before it is killed. A tool call that takes longer is cut off.
+- `harbor.sessions.load()` says per agent how many sessions wait, for how long, and how many run: what to scale by.
+- A session cut off by crashes five times in the same step fails (Pi Durable's `restartLimit`); a drained stop does not count.
+- `scripts/soak.ts` tries it: long agents while task servers are redeployed and killed and chats are timed.
 
 ## Agents over MCP
 

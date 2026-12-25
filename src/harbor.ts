@@ -3,7 +3,7 @@ import pg from "pg";
 import { type Blobs, postgresBlobs } from "./blobs.ts";
 import { type FeedEvent, JournalFeed, type Listener, type SessionView, type SessionWatch } from "./feed.ts";
 import type { JsonValue } from "@earendil-works/chord/json";
-import { ABORT_KIND, type AgentFactory, type Answer, ASK_KIND, CALLS_CHANNEL, DONE_CHANNEL, INPUT_KIND, SessionHost } from "./host.ts";
+import { ABORT_KIND, type AgentFactory, type Answer, ASK_KIND, CALLS_CHANNEL, DONE_CHANNEL, INPUT_KIND, SessionHost, WAITING } from "./host.ts";
 import { removeSchedule, type Schedule, setSchedule } from "./schedules.ts";
 import { Notifier } from "./notify.ts";
 import type { Sandboxes } from "./sandbox.ts";
@@ -32,6 +32,11 @@ export interface HarborOptions {
 	readonly pollMs?: number;
 	/** How long a session with nothing to do stays open on a server before it is let go. Default 30 s. */
 	readonly idleMs?: number;
+	/**
+	 * The most sessions this server works on at once; more wait for a place here or on another server, the oldest work
+	 * first. A session that waits for its tasks or for people gives its place up when others need it. Default: no limit.
+	 */
+	readonly maxSessions?: number;
 	/** The sandboxes the agents open, so that deleting a session removes its sandbox too. */
 	readonly sandboxes?: Sandboxes;
 	/**
@@ -51,6 +56,17 @@ export interface SessionInfo {
 	readonly owner: string | undefined;
 	/** Whether it has work that can run now. */
 	readonly active: boolean;
+}
+
+/** How much work there is for an agent's servers: what to scale them by. */
+export interface AgentLoad {
+	readonly agent: string;
+	/** Sessions with work to do that no server is on. */
+	readonly waiting: number;
+	/** How long the oldest input or call of those has waited, in ms. */
+	readonly longestMs: number;
+	/** Sessions a server is working on. */
+	readonly running: number;
 }
 
 /** An action that threw on the server that ran it. */
@@ -175,6 +191,7 @@ export class Harbor {
 			leaseMs: this.#options.leaseMs,
 			pollMs: this.#options.pollMs,
 			idleMs: this.#options.idleMs,
+			maxSessions: this.#options.maxSessions,
 			log: this.#options.log,
 		});
 		this.#host.start();
@@ -189,10 +206,14 @@ export class Harbor {
 		this.#pruning.unref();
 	}
 
-	/** Give this server's sessions up, so others continue them at once, and close its connections. */
-	async stop(): Promise<void> {
+	/**
+	 * Give this server's sessions up, so others continue them at once, and close its connections. By itself that is now,
+	 * and a tool call under way is cut off. With `drainMs` the server takes no more sessions and gives each one up between
+	 * two steps, when its model request or tool calls under way have ended, or after that long all the same.
+	 */
+	async stop(options: { drainMs?: number } = {}): Promise<void> {
 		clearInterval(this.#pruning);
-		await this.#host?.stop();
+		await this.#host?.stop(options);
 		this.#feed.close();
 		await this.#notifier.close();
 		await this.pool.end();
@@ -232,6 +253,21 @@ export class Harbor {
 				[agent],
 			);
 			return found.rows.map((row) => row.session_id);
+		},
+		/**
+		 * How much work waits and runs, by agent: what to add or remove servers by. Agents without any are left out, and
+		 * so are tasks held back by their group's limit.
+		 */
+		load: async (): Promise<AgentLoad[]> => {
+			const found = await this.pool.query<{ agent: string; waiting: number; longest: number; running: number }>(
+				`SELECT agent, count(*) FILTER (WHERE waits)::int AS waiting, count(*) FILTER (WHERE NOT waits)::int AS running,
+				        coalesce(extract(epoch FROM now() - min(since) FILTER (WHERE waits)) * 1000, 0)::float8 AS longest
+				 FROM (SELECT c.agent, ${WAITING} AS waits, c.owner IS NOT NULL AND c.lease_until >= now() AND c.active AS runs,
+				              (SELECT min(i.at) FROM pw_calls i WHERE i.session_id = c.session_id AND i.status = 'pending') AS since
+				       FROM pw_sessions c) s
+				 WHERE waits OR runs GROUP BY agent ORDER BY agent`,
+			);
+			return found.rows.map(({ agent, waiting, longest, running }) => ({ agent, waiting, longestMs: Math.max(0, Math.round(longest)), running }));
 		},
 		get: (id: string): Session => ({
 			id,

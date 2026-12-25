@@ -5,7 +5,7 @@ export { PgStorage } from "./pg-storage.ts";
 export type { Also, Committer, PgStorageOptions } from "./pg-storage.ts";
 export { claimSession, deleteSession, EFFECT_KIND, migrate, PgJournalStorage, prune, SCHEMA_VERSION, StorageFenced } from "./storage.ts";
 export type { TranscriptLine } from "./transcript.ts";
-export { ActionFailed, CallTimeout, createHarbor, type Session, type SessionInfo, type Sql, Harbor, type HarborOptions } from "./harbor.ts";
+export { ActionFailed, type AgentLoad, CallTimeout, createHarbor, type Session, type SessionInfo, type Sql, Harbor, type HarborOptions } from "./harbor.ts";
 export { type DockerSandboxOptions, dockerSandboxes, type Sandbox, type Sandboxes } from "./sandbox.ts";
 export { type BlobRef, type Blobs, postgresBlobs } from "./blobs.ts";
 export {
