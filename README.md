@@ -143,6 +143,9 @@ What an app with its own tables needs to treat each of its threads as a session:
 - **`session.abort()`** stops the run, its tools, its child conversations and the inputs queued behind it.
 - **`held.commit(api, (tx, also) => ...)`**, on what an agent's factory gets, is a commit of the session that carries
   the app's SQL: `also(run, stored)` runs in the same Postgres transaction. The transcript shows nothing of it.
+- **`sessions.busy(agent)`** lists the sessions that have work: a run going on, or an input not settled yet.
+- **`createWorld({ sole: true })`** is for an app that runs one server: at `start()` it takes back what its earlier
+  process left claimed at once, instead of a lease later.
 - **`session.watch(listener)`** keeps every conversation of the session, child ones included, up to date: the newest
   100 entries whole and what is being generated. `follow()` stays the plain stream of the main one.
 

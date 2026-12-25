@@ -212,6 +212,15 @@ export class World {
 			await this.#options.sandboxes?.destroy(id);
 			return found;
 		},
+		/** The sessions of `agent` that have work: a run going on, or an input or call not finished yet. */
+		busy: async (agent: string): Promise<string[]> => {
+			const found = await this.pool.query<{ session_id: string }>(
+				`SELECT session_id FROM pw_sessions s WHERE agent = $1
+				 AND (active OR EXISTS (SELECT 1 FROM pw_calls c WHERE c.session_id = s.session_id AND c.status = 'pending')) ORDER BY session_id`,
+				[agent],
+			);
+			return found.rows.map((row) => row.session_id);
+		},
 		get: (id: string): Session => ({
 			id,
 			send: async (content, options) => {

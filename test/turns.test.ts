@@ -182,7 +182,11 @@ describe("turns", { timeout: 20_000 }, () => {
 		sole.defineAgent(agent, { models: models(), registry: createRegistry(), model: { provider: "faux", modelId: "small" }, onSettled: (_context, outcome) => void answered.push(outcome.status) });
 		await sole.start();
 		await sole.sessions.get(agent).send("hello");
+		expect(await sole.sessions.busy(agent)).toEqual([agent]);
 		await until("an answer", () => answered.length === 1);
+		// Stopping what is not running leaves it idle, not marked busy.
+		await sole.sessions.get(agent).abort();
+		await until("an idle session", async () => (await sole.sessions.busy(agent)).length === 0);
 		expect(answered).toEqual(["done"]);
 		await sole.stop();
 	});

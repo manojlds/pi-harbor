@@ -4,6 +4,7 @@ import type { CommitOptions, Conversation, EntryRecord, HarnessOptions, Tx, Wake
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { Pool } from "pg";
+import { alarmAt } from "./alarm.ts";
 import { deliverDue } from "./schedules.ts";
 import { type Also, type Committer as Commits, commitWith, PgStorage } from "./pg-storage.ts";
 import { EFFECT_KIND } from "./storage.ts";
@@ -165,7 +166,7 @@ type Held = {
 	/** The writes of its wake state, in order. */
 	writes: Promise<void>;
 	/** Fires at its earliest sleep's end. With `onWake`, the Harness arms no timer of its own. */
-	alarm?: NodeJS.Timeout;
+	alarm?: () => void;
 	/** Its calls, run one at a time in the order they were stored. */
 	calls: Promise<void>;
 	/** The calls queued or running here, by id. */
@@ -351,7 +352,7 @@ export class SessionHost {
 
 	/** Forget a session here, if `held` is still how this server holds it. */
 	#drop(held: Held, why: "idle" | "stopped" | "lost" = "lost"): Promise<void> {
-		clearTimeout(held.alarm);
+		held.alarm?.();
 		if (this.#held.get(held.sessionId) !== held) return Promise.resolve();
 		this.#held.delete(held.sessionId);
 		return Promise.resolve()
@@ -363,14 +364,14 @@ export class SessionHost {
 	#onWake(held: Held, wake: Wake): void {
 		held.wake = wake;
 		if (wake.active) held.busyAt = Date.now();
-		clearTimeout(held.alarm);
+		held.alarm?.();
 		held.alarm = undefined;
 		if (wake.at !== undefined && this.#held.get(held.sessionId) === held) {
-			held.alarm = setTimeout(() => {
+			held.alarm = alarmAt(wake.at, () => {
 				if (this.#held.get(held.sessionId) !== held) return;
 				held.busyAt = Date.now();
 				held.harness.resume();
-			}, Math.max(0, wake.at - Date.now()));
+			});
 		}
 		held.writes = held.writes
 			.then(() =>
@@ -473,6 +474,8 @@ export class SessionHost {
 			if (call.kind !== INPUT_KIND && call.kind !== ASK_KIND) await this.#settle(call.id, "failed", String((error as Error).message ?? error));
 		} finally {
 			held.busyAt = Date.now();
+			// The row was marked active before it was known whether there is work: say how it is.
+			if (this.#held.get(held.sessionId) === held) this.#onWake(held, held.harness.wake());
 		}
 	}
 
