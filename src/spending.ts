@@ -121,17 +121,36 @@ const refusal = (model: Model<never>, errorMessage: string): AssistantMessage =>
 	timestamp: Date.now(),
 });
 
+/** What `check` says, asked again for a while if it fails: Postgres dropping a connection must not end a run. */
+async function persist<T>(check: () => Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+	for (let wait = 50; ; wait *= 2) {
+		try {
+			return await check();
+		} catch (error) {
+			// 50 ms, 100 ms, ... 12.8 s in all: by then others have claimed the sessions of a server that cannot reach Postgres.
+			if (wait > 6_400 || signal?.aborted) throw error;
+			await new Promise<void>((resolve) => {
+				const go = () => (clearTimeout(timer), signal?.removeEventListener("abort", go), resolve());
+				const timer = setTimeout(go, wait);
+				signal?.addEventListener("abort", go, { once: true });
+			});
+		}
+	}
+}
+
 /**
  * `models` that asks `over` before each request and, if it gives a reason, answers with that as the model's error. Here
  * rather than in a hook before requests: Pi Durable goes on with the request when such a hook throws.
  */
 export function limitModels(models: Models, over: () => Promise<string | undefined>): Models {
+	/** Each request's options come last. */
+	const ask = (options: unknown) => persist(over, (options as { signal?: AbortSignal } | undefined)?.signal);
 	type Any = (...args: never[]) => unknown;
 	const streaming = (name: "stream" | "streamSimple") => (model: Model<never>, ...rest: unknown[]) => {
 		const out = createAssistantMessageEventStream();
 		void (async () => {
 			try {
-				const reason = await over();
+				const reason = await ask(rest[1]);
 				if (reason !== undefined) return out.push({ type: "error", reason: "error", error: refusal(model, reason) });
 				for await (const event of (models[name] as Any)(...([model, ...rest] as never[])) as AssistantMessageEventStream) out.push(event);
 			} catch (error) {
@@ -146,13 +165,13 @@ export function limitModels(models: Models, over: () => Promise<string | undefin
 	};
 	for (const name of ["complete", "completeSimple"] as const) {
 		replaced[name] = async (model: Model<never>, ...rest: unknown[]) => {
-			const reason = await over();
+			const reason = await ask(rest[1]);
 			return reason === undefined ? (models[name] as Any)(...([model, ...rest] as never[])) : refusal(model, reason);
 		};
 	}
 	for (const name of ["generateImages", "classify"] as const) {
 		replaced[name] = async (...args: never[]) => {
-			const reason = await over();
+			const reason = await ask(args[2]);
 			if (reason !== undefined) throw new Error(reason);
 			return (models[name] as Any)(...args);
 		};

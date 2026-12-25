@@ -1,3 +1,4 @@
+import type { Api, Model, Models } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { createRegistry } from "@earendil-works/pi-durable";
@@ -5,6 +6,7 @@ import { afterAll, beforeAll, expect, it } from "vitest";
 import { createChatEndpoint } from "../src/chat.ts";
 import { type ChatState, createChatClient } from "../src/chat-client.ts";
 import { type AgentDefinition, createHarbor, type Harbor, type HeldSession, type Outcome, type Spending } from "../src/index.ts";
+import { limitModels } from "../src/spending.ts";
 import { closeTestPool, DATABASE_URL, testPool } from "./helpers.ts";
 
 /** What agents may spend: per session, per user, and all together. */
@@ -155,6 +157,25 @@ it("limits all together, and is not retried whatever the amount", { timeout: 30_
 	} finally {
 		await (await testPool()).query("DELETE FROM ph_spend WHERE session_id = $1", [`${P}much`]);
 	}
+});
+
+it("asks again when it cannot tell, so a dropped connection does not end a run; and gives up when stopped", { timeout: 30_000 }, async () => {
+	const { models } = agent({ id: "alone" } as HeldSession) as { models: Models };
+	const model = models.getModel("faux", "m") as Model<Api>;
+	let failures = 3;
+	const flaky = limitModels(models, async () => {
+		if (failures-- > 0) throw new Error("Connection terminated unexpectedly");
+		return undefined;
+	});
+	expect((await flaky.streamSimple(model, { messages: [] }).result()).stopReason).toBe("stop");
+
+	const stop = new AbortController();
+	const gone = limitModels(models, async () => Promise.reject(new Error("no connection")));
+	const answer = gone.streamSimple(model, { messages: [] }, { signal: stop.signal }).result();
+	setTimeout(() => stop.abort(), 200);
+	const before = Date.now();
+	expect(await answer).toMatchObject({ stopReason: "error", errorMessage: "no connection" });
+	expect(Date.now() - before).toBeLessThan(2_000);
 });
 
 it("counts days", async () => {
