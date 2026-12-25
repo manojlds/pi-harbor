@@ -410,6 +410,8 @@ const page = <T extends { id: number }>(values: T[], limit: number, order: "asce
 };
 
 type Effect = { readonly client: PoolClient; used: boolean };
+/** SQL that goes into the transaction of the commit carrying its marker entry. */
+type Attached = (sql: PoolClient) => Promise<void>;
 
 export interface PgStorageOptions {
 	/** The claim on the session's `pw_sessions` row this storage is opened under: a commit is refused once it is taken again. */
@@ -436,6 +438,7 @@ export class PgStorage implements Storage {
 	/** Commits run one at a time, in call order. */
 	#queue: Promise<unknown> = Promise.resolve();
 	readonly #effects = new Map<string, Effect>();
+	readonly #attached = new Map<string, Attached>();
 
 	private constructor(pool: Pool, sessionId: string, options: PgStorageOptions, nextId: number, nextSeq: number) {
 		this.#pool = pool;
@@ -512,7 +515,25 @@ export class PgStorage implements Storage {
 		return run;
 	}
 
+	/**
+	 * A `transact` effect owns the transaction its batch is written in, so a call that carries two of them is written
+	 * as two: up to and with the first effect's batch, then the rest.
+	 */
 	async #commitNow(batches: readonly (readonly StorageWrite[])[], receive: (index: number, seq: Seq) => void, forced: readonly number[] | undefined): Promise<CommitResult> {
+		if (this.#effects.size > 1) {
+			const first = batches.findIndex((writes) => this.#effectOf([writes]) !== undefined);
+			const split = first + 1;
+			if (first >= 0 && split < batches.length && this.#effectOf(batches.slice(split)) !== undefined) {
+				const head = await this.#commitOnce(batches.slice(0, split), receive, forced?.slice(0, split));
+				if (head.kind !== "stored") return head;
+				const tail = await this.#commitNow(batches.slice(split), (index, seq) => receive(index + split, seq), forced?.slice(split));
+				return { ...tail, stored: head.stored + tail.stored } as CommitResult;
+			}
+		}
+		return this.#commitOnce(batches, receive, forced);
+	}
+
+	async #commitOnce(batches: readonly (readonly StorageWrite[])[], receive: (index: number, seq: Seq) => void, forced: readonly number[] | undefined): Promise<CommitResult> {
 		this.#assertOpen();
 		const session = this.sessionId;
 		const effect = this.#effectOf(batches);
@@ -537,6 +558,7 @@ export class PgStorage implements Storage {
 			if (next - 1 !== this.#lastSeq) throw new StorageFenced(session);
 			const state = await CommitState.read(client, session, batches);
 			const pending = new PendingWrites();
+			const attached: Attached[] = [];
 			for (const [index, writes] of batches.entries()) {
 				let actions: Actions;
 				try {
@@ -562,12 +584,14 @@ export class PgStorage implements Storage {
 				state.apply(writes, actions, seq);
 				pending.add(writes, actions, seq, state);
 				seqs.push(seq);
+				attached.push(...this.#attachedOf(writes));
 				for (const write of writes) {
 					const id = claimOf(write)?.id;
 					if (id !== undefined) candidate = Math.max(candidate, id + 1);
 				}
 			}
 			await pending.flush(client, session);
+			for (const run of attached) await run(client as PoolClient);
 			if (seqs.length > 0) {
 				await client.query("UPDATE pw_meta SET next_id = $2, next_seq = $3 WHERE session_id = $1", [session, Math.max(Number(meta.rows[0].next_id), candidate), next]);
 				// What a `JournalFeed` on any server hears; delivered when the transaction commits.
@@ -608,6 +632,39 @@ export class PgStorage implements Storage {
 			}
 			action.content = { kind: "base", version: stored.version, value: stored.value } as DocumentContent;
 		}
+	}
+
+	/**
+	 * Have `run` make SQL writes inside the transaction of a Session commit, so they land with it or not at all. Call
+	 * this in the commit's callback and append an entry of kind `EFFECT_KIND` with `data.id` set to the id returned:
+	 * the storage runs `run` on its own connection when it writes that commit, after the commit's records, and an
+	 * error from it fails the commit. Nothing is held open meanwhile, so `run` should carry what to write, not read
+	 * and decide. `detach` the id if the callback ends without committing.
+	 */
+	attach(run: (sql: PoolClient) => Promise<void>): string {
+		const id = randomUUID();
+		this.#attached.set(id, run);
+		return id;
+	}
+
+	/** Forget an `attach` whose commit was not made. One that already ran is not undone: its commit stands. */
+	detach(id: string): void {
+		this.#attached.delete(id);
+	}
+
+	/** The attached writes that `writes` carries the markers of, in order. */
+	#attachedOf(writes: readonly StorageWrite[]): Attached[] {
+		if (this.#attached.size === 0) return [];
+		const runs: Attached[] = [];
+		for (const write of writes) {
+			if (write.type !== "entry" || write.value.kind !== EFFECT_KIND) continue;
+			const id = (write.value.data as { id?: string } | undefined)?.id ?? "";
+			const run = this.#attached.get(id);
+			if (run === undefined) continue;
+			this.#attached.delete(id);
+			runs.push(run);
+		}
+		return runs;
 	}
 
 	#effectOf(batches: readonly (readonly StorageWrite[])[]): Effect | undefined {
