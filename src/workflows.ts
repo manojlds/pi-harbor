@@ -1,5 +1,5 @@
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
-import type { CodemodeSandboxBase } from "@earendil-works/pi-codemode/portable";
+import type { CodemodeRunOptions, CodemodeSandboxBase } from "@earendil-works/pi-codemode/portable";
 import { defineTool, type Extension, hook, ToolTask } from "@earendil-works/pi-durable";
 import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
 import { obj, oneOf, str } from "@earendil-works/pi-schema";
@@ -9,12 +9,17 @@ import { questionTool } from "./tasks.ts";
 export interface WorkflowOptions {
 	/** The agents scripts may run, each with what the model is told it is for. */
 	readonly agents: Readonly<Record<string, string>>;
-	/** How many agent runs one script may start in all. Default 50. */
+	/** How many agent runs one script may start in all. Default 200. */
 	readonly maxRuns?: number;
 	/** How many of them run at once; the others wait their turn. Default 8. */
 	readonly atOnce?: number;
 	/** Cancel an agent run that has not ended after this long, its wait for a turn included. Default: no limit. */
 	readonly timeoutMs?: number;
+	/**
+	 * Stop a script that computes this long without waiting for anything, such as an endless loop. Time spent waiting
+	 * for agents, tools or people never counts: a script may wait for as long as it takes. Default: one minute.
+	 */
+	readonly computeMs?: number;
 	/** What runs the scripts. Default: one QuickJS sandbox for the process, 256 MB a script. */
 	readonly sandbox?: CodemodeSandboxBase;
 }
@@ -26,6 +31,58 @@ const RUN = "run_agent";
 let shared: CodemodeSandbox | undefined;
 
 /**
+ * `sandbox`, stopping scripts that compute for `ms` on end. Durable scripts have no limit of their own, and one that
+ * never waits would keep a processor busy until its server stops, and then the next server's.
+ */
+function limitComputing(sandbox: CodemodeSandboxBase, ms: number): CodemodeSandboxBase {
+	if (!Number.isFinite(ms)) return sandbox;
+	const start = (code: string, options: CodemodeRunOptions) => {
+		const stop = new AbortController();
+		let exceeded = false;
+		let timer: NodeJS.Timeout | undefined;
+		let delivered = 0;
+		const computing = () => {
+			clearTimeout(timer);
+			timer = setTimeout(() => {
+				exceeded = true;
+				stop.abort(new Error("The script computed for too long"));
+			}, ms);
+		};
+		const run = sandbox.start(code, {
+			...options,
+			signal: options.signal === undefined ? stop.signal : AbortSignal.any([options.signal, stop.signal]),
+			onStarted: (fingerprint) => {
+				computing();
+				options.onStarted?.(fingerprint);
+			},
+			onIdle: (seq, issued) => {
+				// Results given to it meanwhile are still to be worked on.
+				if (seq === delivered) clearTimeout(timer);
+				options.onIdle?.(seq, issued);
+			},
+		});
+		return {
+			// As a timeout, which ends the call with an error for the model; an abort would be taken for a server stopping.
+			result: run.result.then((result) => {
+				clearTimeout(timer);
+				if (!exceeded || result.ok || result.error.kind !== "aborted") return result;
+				return { ...result, error: { kind: "timeout" as const, message: `The script computed for ${ms} ms without waiting for anything and was stopped.` } };
+			}),
+			get finished() {
+				return run.finished;
+			},
+			deliver: (...args: Parameters<typeof run.deliver>) => {
+				run.deliver(...args);
+				if (run.finished) return;
+				delivered++;
+				computing();
+			},
+		};
+	};
+	return Object.create(sandbox, { start: { value: start } }) as CodemodeSandboxBase;
+}
+
+/**
  * An extension with which the model writes a workflow as a script: which agents to run, on what, in what order and how
  * many side by side, and what to make of their answers. It is Pi Durable's code mode, whose scripts go on where they
  * were after a restart, with `tools.run_agent` and `tools.ask_user`. While a script waits for agents or people nothing
@@ -34,11 +91,13 @@ let shared: CodemodeSandbox | undefined;
 export function workflows(session: Pick<HeldSession, "id" | "tasks">, options: WorkflowOptions): Extension {
 	const names = Object.keys(options.agents);
 	if (names.length === 0) throw new Error("workflows needs at least one agent");
-	const maxRuns = options.maxRuns ?? 50;
+	const maxRuns = options.maxRuns ?? 200;
 	const atOnce = options.atOnce ?? 8;
 	if (!(atOnce >= 1) || !(maxRuns >= 1)) throw new Error("atOnce and maxRuns must be at least 1");
+	const computeMs = options.computeMs ?? 60_000;
+	if (!(computeMs > 0)) throw new Error("computeMs must be more than 0");
 	const sandbox = options.sandbox ?? (shared ??= new CodemodeSandbox({ memoryLimitBytes: 256 * 1024 * 1024 }));
-	const codemode = createCodemodeExtension({ sandbox });
+	const codemode = createCodemodeExtension({ sandbox: limitComputing(sandbox, computeMs) });
 	const runAgent = defineTool({
 		name: RUN,
 		description: "Run an agent on a task and get its answer as text. Rejects if it does not finish. It sees only the task you write.",

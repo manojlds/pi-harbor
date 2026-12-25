@@ -3,7 +3,7 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 import { createRegistry, defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { obj, str } from "@earendil-works/pi-schema";
 import { approvals, delegateTool, type Harbor } from "../src/index.ts";
-import { workflows } from "../src/workflows.ts";
+import { type WorkflowOptions, workflows } from "../src/workflows.ts";
 import { textOf } from "../src/transcript.ts";
 
 /**
@@ -42,7 +42,7 @@ function models(prefix: string) {
 }
 
 /** `prefix` keeps the servers of one test file from running the sessions of another. */
-export function defineTaskAgents(harbor: Harbor, prefix: string, onSettled: (sessionId: string) => void = () => {}): void {
+export function defineTaskAgents(harbor: Harbor, prefix: string, onSettled: (sessionId: string) => void = () => {}, flow: Partial<WorkflowOptions> = {}): void {
 	for (const agent of ["lead", "worker"]) {
 		harbor.defineAgent(`${prefix}${agent}`, (session) => {
 			const parameters = obj({ text: str() });
@@ -76,11 +76,20 @@ export function defineTaskAgents(harbor: Harbor, prefix: string, onSettled: (ses
 					return { output: [] };
 				},
 			});
+			const slow = defineTool({
+				name: "slow",
+				description: "Takes as many ms as text says",
+				parameters,
+				execute: async (args) => {
+					await new Promise((resolve) => setTimeout(resolve, Number(args.text)));
+					return { output: [{ type: "text", text: `slept ${args.text}` }] };
+				},
+			});
 			const delegate = delegateTool(session, { agents: { [`${prefix}lead`]: "leads", [`${prefix}worker`]: "works" }, background: true });
 			const registry = createRegistry();
-			registry.install(defineExtension({ name: "tasks-test", tools: [danger, question, hang, delegate] }));
+			registry.install(defineExtension({ name: "tasks-test", tools: [danger, question, hang, slow, delegate] }));
 			registry.install(approvals(session, { needs: ({ name }) => (name === "danger" ? "it is dangerous" : false) }));
-			registry.install(workflows(session, { agents: { [`${prefix}worker`]: "works" }, maxRuns: 12, atOnce: 3 }));
+			registry.install(workflows(session, { agents: { [`${prefix}worker`]: "works" }, maxRuns: 12, atOnce: 3, ...flow }));
 			return {
 				models: models(prefix),
 				registry,

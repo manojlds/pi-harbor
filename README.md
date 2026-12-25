@@ -144,6 +144,8 @@ partial answer every 100 ms, which is how finely a stream shows it (Durable's de
 - 120 sessions deleted while they and the agents they started are at work: no error, no deadlock, nothing left behind.
 - A server whose Postgres connections are cut again and again lives on, and its work finishes. A call that ends while
   the server is reading which calls wait is not run a second time.
+- Limits of workflow scripts: endless loops are stopped and their session goes on; waiting longer than that limit for an
+  agent or a tool does not count.
 - Workflow scripts: agents run side by side and in turn within their limits; a script whose servers are killed four times
   over finishes with every agent run once; stopping its session stops them, and queued ones never start.
 - MCP, with the SDK's own client: a task is started through one server and its answer read from another; a question from
@@ -208,7 +210,7 @@ import { workflows } from "pi-harbor/workflows";
 
 harbor.defineAgent("lead", (session) => {
 	const registry = createRegistry();
-	registry.install(workflows(session, { agents: { researcher: "Finds and checks facts" }, maxRuns: 50, atOnce: 8 }));
+	registry.install(workflows(session, { agents: { researcher: "Finds and checks facts" }, maxRuns: 200, atOnce: 8 }));
 	return { models, registry, model };
 });
 ```
@@ -223,6 +225,8 @@ text(await tools.run_agent({ agent: "researcher", task: `Make a table in ${unit}
 
 - It is Pi Durable's code mode: scripts run in a sandbox without network or files, reach only the agent's own tools,
   and go on where they were after a restart. While one waits, nothing runs for it and its session is let go.
+- Waiting has no time limit. Only a script that computes for a minute without waiting for anything is stopped, as an
+  endless loop (`computeMs`). `timeoutMs` limits each agent run, if you want that.
 - `maxRuns` is how many agents one script may start, `atOnce` how many run together; the others wait their turn, shown
   as `queued` by `harbor.tasks.list()`. Your own tools can use the same limits: `session.tasks.run(api, tasks, context, { group })`.
 - Agents a script no longer waits for when it ends are cancelled. `approvals` holds a script's calls as it does others.
