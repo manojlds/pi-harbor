@@ -326,13 +326,17 @@
 		$("which").textContent = AGENTS.length === 1 ? name : `${AGENTS.length} agents`;
 		$("to").textContent = name ? `Chatting with ${name}` : "\u00a0";
 		$("say").placeholder = `Message ${name}…`;
+		// Of an agent that was renamed or removed since.
+		const gone = state !== undefined && !AGENTS.includes(name);
+		$("send").hidden = gone;
 		$("agent").hidden = id !== undefined || AGENTS.length < 2;
 		const first = (at) => messages[at - 1]?.role !== "assistant";
 		list($("messages"), [
 			...messages.map((message, at) => [message.id, [message, first(at)], () => messageNode(message, first(at))]),
 			...(writing ? [["writing", [writing, first(messages.length)], () => answer(rich(writing), first(messages.length))]] : []),
-			...(busy && !writing && asks.length === 0 ? [["busy", running, () => el("div", { className: "trace" }, el("i", { className: "pulse" }), running.length ? `Using ${named(running)}` : "Thinking")]] : []),
+			...(busy && !writing && asks.length === 0 && !gone ? [["busy", running, () => el("div", { className: "trace" }, el("i", { className: "pulse" }), running.length ? `Using ${named(running)}` : "Thinking")]] : []),
 			...queued.map((message) => [message.requestId, message, () => el("div", { className: "message user waiting" }, el("p", { textContent: message.text }), el("p", { className: "quiet", textContent: "Waiting" }))]),
+			...(gone ? [["gone", name, () => el("p", { className: "trace", textContent: `No agent is called ${name} any more, so nothing here gets an answer. Define it again, or start a new conversation.` })]] : []),
 			...(failure ? [["failure", failure, () => el("p", { className: "trace", textContent: FAILURES[failure] ?? `No answer: ${failure}` })]] : []),
 		]);
 		list($("asks"), asks.map((task) => [task.id, task.ask, () => askNode(task)]));
@@ -340,7 +344,7 @@
 		$("work").hidden = agents.length === 0;
 		$("work").querySelector("summary span").textContent = `${agents.length} ${agents.length === 1 ? "agent" : "agents"} working: ${agents.map((task) => task.label).join(", ")}`;
 		list($("work").querySelector("ul"), agents.map((task) => [task.id, [task.label, task.queued], () => el("li", {}, el("span", { textContent: task.queued ? `${task.label}, waiting to start` : task.label }), el("button", { textContent: "Cancel", ariaLabel: `Cancel ${task.label}`, onclick: () => settle(client.cancel(id, task.id)) }))]));
-		$("stop").hidden = !busy;
+		$("stop").hidden = !busy || gone;
 		renderUsage(usage);
 		toEnd();
 	}
@@ -426,7 +430,7 @@
 		await listChats();
 	}
 	async function start() {
-		await open((await client.list()).chats[0]?.id);
+		await open((await client.list()).chats.find((chat) => AGENTS.includes(chat.agent))?.id);
 	}
 	async function say(content) {
 		near = true;

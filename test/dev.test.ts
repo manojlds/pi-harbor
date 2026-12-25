@@ -53,6 +53,7 @@ it("chats with the agent that was picked, and shows what it cost", async () => {
 			resolve(now);
 		});
 	});
+	await client.remove(id);
 	expect(state).toMatchObject({ agent: `${PREFIX}checker`, usage: { agents: [{ model: "scripted/small", context: { window: 2_000 } }] } });
 });
 
