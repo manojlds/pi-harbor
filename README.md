@@ -48,11 +48,21 @@ The example and the tests use a scripted model (pi-ai's faux provider), so nothi
 ## Install
 
 ```sh
-npm install pi-harbor @earendil-works/pi-durable@1.11.0 @earendil-works/pi-ai@1.11.0
+npm install pi-harbor
 ```
 
-Node 24 or newer, and a Postgres. The Pi packages are peer dependencies, at exactly the version pi-harbor is built
-on: your app and pi-harbor must load the same copy of Pi Durable, or no turn runs.
+Node 24 or newer, and a Postgres. The Pi packages come with it, at the version it is built on (npm 7+ and pnpm install
+peer dependencies by themselves). Import them through pi-harbor, and there is nothing else to install or keep in step:
+
+```ts
+import { createHarbor } from "pi-harbor";
+import { createRegistry, defineTool } from "pi-harbor/durable";   // Pi Durable
+import { createModels } from "pi-harbor/ai/models";               // Pi AI
+import { obj, str } from "pi-harbor/schema";
+```
+
+If your app imports `@earendil-works/...` packages itself, add those to its own dependencies at exactly the version
+pi-harbor names in its `peerDependencies`: both must load the same copy of Pi Durable, or no turn runs.
 
 ## Run
 
