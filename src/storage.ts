@@ -96,7 +96,7 @@ export async function migrate(pool: Pool): Promise<void> {
 		await client.query("INSERT INTO pw_schema (version) VALUES (0) ON CONFLICT DO NOTHING");
 		const stored = await client.query<{ version: number }>("SELECT version FROM pw_schema");
 		const version = (stored.rows[0] as { version: number }).version;
-		if (version > SCHEMA_VERSION) throw new Error(`The database is at pi-world schema ${version}; this code knows up to ${SCHEMA_VERSION}. Run a newer pi-world.`);
+		if (version > SCHEMA_VERSION) throw new Error(`The database is at pi-harbor schema ${version}; this code knows up to ${SCHEMA_VERSION}. Run a newer pi-harbor.`);
 		for (let step = version; step < SCHEMA_VERSION; step++) await client.query(MIGRATIONS[step] as string);
 		if (version < SCHEMA_VERSION) await client.query("UPDATE pw_schema SET version = $1", [SCHEMA_VERSION]);
 		await client.query("COMMIT");
@@ -181,7 +181,7 @@ ins AS (INSERT INTO pw_journal (session_id, seq, writes) ${ROWS} WHERE EXISTS (S
 ${STORED}`;
 
 /**
- * The store pi-world had first, kept to read sessions written with it (`importJournal` moves one into `PgStorage`'s
+ * The store pi-harbor had first, kept to read sessions written with it (`importJournal` moves one into `PgStorage`'s
  * tables). New sessions use `PgStorage`.
  *
  * One Pi Durable session in Postgres: an append-only journal of its commits, one row each, keyed by

@@ -10,8 +10,8 @@ import type { Sandboxes } from "./sandbox.ts";
 import { deleteSession, migrate, prune } from "./storage.ts";
 import type { TranscriptLine } from "./transcript.ts";
 
-export interface WorldOptions {
-	/** The Postgres every server of this world shares. */
+export interface HarborOptions {
+	/** The Postgres every server of this harbor shares. */
 	readonly connectionString: string;
 	/** A label for this server in logs and in `SessionInfo.owner`. */
 	readonly name: string;
@@ -33,7 +33,7 @@ export interface WorldOptions {
 	 * after a crash from applying it twice, so keep them longer than any run can be interrupted for. Default 30 days.
 	 */
 	readonly keepMs?: number;
-	/** Where immutable files go. Default: the world's own Postgres. */
+	/** Where immutable files go. Default: the harbor's own Postgres. */
 	readonly blobs?: Blobs;
 	readonly log?: (event: string, fields: Record<string, unknown>) => void;
 }
@@ -109,16 +109,16 @@ export interface Session {
 }
 
 /**
- * This server's part in a world: Pi Durable sessions in one Postgres, run by whichever servers are up. Define the
+ * This server's part in a harbor: Pi Durable sessions in one Postgres, run by whichever servers are up. Define the
  * agents this server can run, `start()`, and use sessions by id; where a session runs is not the caller's concern.
  */
-export class World {
+export class Harbor {
 	readonly pool: pg.Pool;
 	/** Immutable files every server can read. */
 	readonly blobs: Blobs;
 	/** This process, as sessions name their owner: unique per start. */
 	readonly owner: string;
-	readonly #options: WorldOptions;
+	readonly #options: HarborOptions;
 	readonly #agents = new Map<string, AgentFactory>();
 	readonly #notifier: Notifier;
 	readonly #feed: JournalFeed;
@@ -126,7 +126,7 @@ export class World {
 	#host: SessionHost | undefined;
 	#pruning: NodeJS.Timeout | undefined;
 
-	constructor(options: WorldOptions) {
+	constructor(options: HarborOptions) {
 		this.#options = options;
 		this.owner = `${options.name}:${randomUUID().slice(0, 8)}`;
 		this.pool = new pg.Pool({ connectionString: options.connectionString });
@@ -204,7 +204,7 @@ export class World {
 		},
 		/**
 		 * Remove a session for good: its history, calls, claim and schedules, in one transaction, then its sandbox when
-		 * the world was given `sandboxes`. A server running it is refused at its next commit and lets it go; a model
+		 * the harbor was given `sandboxes`. A server running it is refused at its next commit and lets it go; a model
 		 * request in flight is not cancelled. Returns whether there was such a session.
 		 */
 		delete: async (id: string): Promise<boolean> => {
@@ -335,5 +335,5 @@ export class World {
 	}
 }
 
-export const createWorld = (options: WorldOptions): World => new World(options);
+export const createHarbor = (options: HarborOptions): Harbor => new Harbor(options);
 export type { Answer, FeedEvent, Schedule, SessionView, SessionWatch };

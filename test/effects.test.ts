@@ -5,14 +5,14 @@ import { createRegistry, defineExtension, defineTool, Harness } from "@earendil-
 import { obj, str } from "@earendil-works/pi-schema";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { textOf } from "../example/agent.ts";
-import { createWorld, EFFECT_KIND, PgStorage, StorageFenced, type World } from "../src/index.ts";
+import { createHarbor, EFFECT_KIND, PgStorage, StorageFenced, type Harbor } from "../src/index.ts";
 import { closeTestPool, DATABASE_URL, newSessionId, testPool } from "./helpers.ts";
 
 /** An app table and a session changed in one transaction. */
 
 const context = BACKGROUND_CONTEXT;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-let world: World;
+let harbor: Harbor;
 
 const card = async (id: string) =>
 	(await (await testPool()).query<{ status: string; moves: number }>("SELECT status, moves FROM test_cards WHERE id = $1", [id])).rows[0];
@@ -42,8 +42,8 @@ beforeAll(async () => {
 	const pool = await testPool();
 	await pool.query(`CREATE TABLE IF NOT EXISTS test_cards (
 		id text PRIMARY KEY, status text NOT NULL DEFAULT 'todo' CHECK (status IN ('todo', 'doing', 'done')), moves int NOT NULL DEFAULT 0)`);
-	world = createWorld({ connectionString: DATABASE_URL, name: "effects", pollMs: 100 });
-	world.defineAgent("mover", (session) => {
+	harbor = createHarbor({ connectionString: DATABASE_URL, name: "effects", pollMs: 100 });
+	harbor.defineAgent("mover", (session) => {
 		const move = defineTool({
 			name: "move",
 			description: "Move a card",
@@ -82,18 +82,18 @@ beforeAll(async () => {
 			},
 		};
 	});
-	await world.start();
+	await harbor.start();
 });
 
 afterAll(async () => {
-	await world.stop();
+	await harbor.stop();
 	await closeTestPool();
 });
 
 async function answers(sessionId: string, count: number) {
 	const deadline = Date.now() + 15_000;
 	for (;;) {
-		const transcript = await world.sessions.get(sessionId).transcript();
+		const transcript = await harbor.sessions.get(sessionId).transcript();
 		const said = transcript.filter((line) => line.kind === "pi.assistant" && line.text?.startsWith("tool said"));
 		if (said.length >= count) return { transcript, said: said.map((line) => line.text ?? "") };
 		if (Date.now() > deadline) throw new Error(`Timed out waiting for answer ${count}`);
@@ -104,7 +104,7 @@ async function answers(sessionId: string, count: number) {
 describe("effects", () => {
 	it("a tool moves a card and records it in its session, together", async () => {
 		const id = await newCard();
-		const session = await world.sessions.create("mover");
+		const session = await harbor.sessions.create("mover");
 		await session.send(`move ${id} doing`, { requestId: "r1" });
 		const { transcript, said } = await answers(session.id, 1);
 		expect(said[0]).toBe("tool said: moved (1)");
@@ -116,7 +116,7 @@ describe("effects", () => {
 
 	it("an effect that landed is not run again", async () => {
 		const id = await newCard();
-		const session = await world.sessions.create("mover");
+		const session = await harbor.sessions.create("mover");
 		expect(await session.call("twice", { card: id, key: "k1" })).toEqual([true, false]);
 		expect(await card(id)).toEqual({ status: "doing", moves: 1 });
 		const effects = (await session.transcript()).filter((line) => line.kind === EFFECT_KIND);
@@ -125,7 +125,7 @@ describe("effects", () => {
 
 	it("a failing app write changes nothing, and the session goes on", async () => {
 		const id = await newCard();
-		const session = await world.sessions.create("mover");
+		const session = await harbor.sessions.create("mover");
 		await session.send(`move ${id} nowhere`, { requestId: "r1" }); // refused by the table's check
 		const first = await answers(session.id, 1);
 		expect(first.said[0]).toContain("test_cards_status_check");

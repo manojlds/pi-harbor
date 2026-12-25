@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS pw_blobs (
 `;
 
 /**
- * Blobs in the world's own Postgres: nothing more to run. Right for files up to some tens of megabytes; larger
+ * Blobs in the harbor's own Postgres: nothing more to run. Right for files up to some tens of megabytes; larger
  * ones, or many gigabytes in total, belong in an object store behind the same interface.
  */
 export function postgresBlobs(pool: Pool): Blobs {

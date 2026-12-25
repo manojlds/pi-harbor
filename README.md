@@ -1,4 +1,4 @@
-# pi-world
+# pi-harbor
 
 A library for running [Pi Durable](https://github.com/earendil-works/pi/tree/main/packages/durable) agents as
 sessions in one Postgres, on any number of servers. A session is one piece of agent work (a thread, a task
@@ -6,29 +6,29 @@ attempt); whichever server is up runs it, and another continues it if that serve
 grew an API.
 
 ```ts
-import { createWorld } from "pi-world";
+import { createHarbor } from "pi-harbor";
 
-const world = createWorld({ connectionString, name: "server-1" });
-world.defineAgent("extractor", { models, registry, model, actions: { summary: ({ root }) => ... } });
-await world.start();
+const harbor = createHarbor({ connectionString, name: "server-1" });
+harbor.defineAgent("extractor", { models, registry, model, actions: { summary: ({ root }) => ... } });
+await harbor.start();
 
-const session = await world.sessions.create("extractor", { id: taskId }); // making it twice is harmless
+const session = await harbor.sessions.create("extractor", { id: taskId }); // making it twice is harmless
 await session.send("extract the rates", { requestId });                    // from any server
 const summary = await session.call("summary");                             // runs where the session is
 const stop = await session.follow((event) => ...);                         // snapshot, then every change
 const answer = await session.ask("is source 12 in force?", { requestId }); // input and its answer, e.g. from a tool
-await world.schedules.set("daily", { agent: "extractor", content: "refresh", cron: "0 6 * * *" });
+await harbor.schedules.set("daily", { agent: "extractor", content: "refresh", cron: "0 6 * * *" });
 
 // A working folder that follows the session, and files every server can read.
 const sandboxes = dockerSandboxes({ image: "debian:stable-slim" });
-world.defineAgent("coder", (session) => {
+harbor.defineAgent("coder", (session) => {
 	const sandbox = sandboxes.open(session.id);
 	return { models, registry, model, env: () => sandbox.env(), dispose: (why) => (why === "idle" ? sandbox.rest() : sandbox.close()) };
 });
-const ref = await world.blobs.put(pdfBytes, { contentType: "application/pdf" }); // { key: "sha256:...", size }
+const ref = await harbor.blobs.put(pdfBytes, { contentType: "application/pdf" }); // { key: "sha256:...", size }
 
 // The app's own tables and the session, changed in one transaction, from inside a tool.
-world.defineAgent("worker", (session) => ({
+harbor.defineAgent("worker", (session) => ({
 	...,
 	registry: registryWith(defineTool({
 		name: "finish", ...,
@@ -44,6 +44,15 @@ world.defineAgent("worker", (session) => ({
 ```
 
 The example and the tests use a scripted model (pi-ai's faux provider), so nothing here makes a paid call.
+
+## Install
+
+```sh
+npm install pi-harbor @earendil-works/pi-durable@1.11.0 @earendil-works/pi-ai@1.11.0
+```
+
+Node 24 or newer, and a Postgres. The Pi packages are peer dependencies, at exactly the version pi-harbor is built
+on: your app and pi-harbor must load the same copy of Pi Durable, or no turn runs.
 
 ## Run
 
@@ -73,7 +82,7 @@ partial answer every 100 ms, which is how finely a stream shows it (Durable's de
   passes its storage conformance suite. One writer at a time is enforced: a commit is refused if another process
   committed since, and by the epoch of the claim the storage was opened under. A refused commit throws
   `StorageFenced`, which fails that Harness.
-- **`src/world.ts`** `World`: the API above. `send` and `call` store a row in `pw_calls` and announce it; `call`
+- **`src/harbor.ts`** `Harbor`: the API above. `send` and `call` store a row in `pw_calls` and announce it; `call`
   waits for the result's announcement.
 - **Effects** (`session.transact`, `PgStorage.transact`): the app's writes run in a transaction that is left
   open; the Session commit that follows carries a `pw.effect` entry, and the storage writes that commit in the
@@ -81,7 +90,7 @@ partial answer every 100 ms, which is how finely a stream shows it (Durable's de
 - **`src/sandbox.ts`** `dockerSandboxes`: one Docker container per session, made at its first tool call and kept
   across turns and servers. Tools reach it through `@earendil-works/pi-env`'s daemon, started with `docker exec`,
   as a Pi Durable `ExecutionEnv`. `Sandboxes` is the interface another sandbox service would implement.
-- **`src/blobs.ts`** `postgresBlobs`: immutable, content-addressed files in the world's Postgres, behind the
+- **`src/blobs.ts`** `postgresBlobs`: immutable, content-addressed files in the harbor's Postgres, behind the
   `Blobs` interface an object store would implement.
 - **`src/schedules.ts`**: due schedules are turned into inputs in one transaction with their rows locked, so each
   due time is delivered once whichever servers look.
@@ -144,7 +153,7 @@ What an app with its own tables needs to treat each of its threads as a session:
 - **`held.commit(api, (tx, also) => ...)`**, on what an agent's factory gets, is a commit of the session that carries
   the app's SQL: `also(run, stored)` runs in the same Postgres transaction. The transcript shows nothing of it.
 - **`sessions.busy(agent)`** lists the sessions that have work: a run going on, or an input not settled yet.
-- **`createWorld({ sole: true })`** is for an app that runs one server: at `start()` it takes back what its earlier
+- **`createHarbor({ sole: true })`** is for an app that runs one server: at `start()` it takes back what its earlier
   process left claimed at once, instead of a lease later.
 - **`session.watch(listener)`** keeps every conversation of the session, child ones included, up to date: the newest
   100 entries whole and what is being generated. `follow()` stays the plain stream of the main one.
@@ -183,20 +192,26 @@ transcript line of a failed model request ends in `[failed: <the provider's mess
 
 ## Keeping a database over time
 
-- **Schema.** `migrate()` (run by `world.start()`) brings a database to this code's schema: the steps are numbered
+- **Schema.** `migrate()` (run by `harbor.start()`) brings a database to this code's schema: the steps are numbered
   in `src/storage.ts`, each runs once, and `pw_schema` records how far a database is. A database made by newer code
   is refused. A change to the tables is a new step; a shipped step is never edited.
-- **Deleting a session.** `world.sessions.delete(id)` removes its history, calls, effects, claim and schedules in
-  one transaction, then its sandbox when the world was given `sandboxes`. A server running it is refused at its
+- **Deleting a session.** `harbor.sessions.delete(id)` removes its history, calls, effects, claim and schedules in
+  one transaction, then its sandbox when the harbor was given `sandboxes`. A server running it is refused at its
   next commit and lets it go.
 - **Retention.** Answered calls and the keys of effects are removed after `keepMs` (default 30 days), by whichever
   server is up, hourly. Sessions themselves are kept until deleted.
 
 ## Moving a store in
 
-`importSqlite(pool, sessionId, file)` from `pi-world/import-sqlite` copies a store made with Pi Durable's
+`importSqlite(pool, sessionId, file)` from `pi-harbor/import-sqlite` copies a store made with Pi Durable's
 `openNodeSqliteStorage` into an empty session, row for row, in one transaction, without writing the file.
-`importJournal(pool, sessionId)` moves a session written by `PgJournalStorage`, the store pi-world had first (a
+`importJournal(pool, sessionId)` moves a session written by `PgJournalStorage`, the store pi-harbor had first (a
 journal of commits replayed into memory at open, `src/storage.ts`), into the tables. `verifyImport` and
 `verifyJournalImport` then read both sides through Pi Durable's storages and list every difference; an empty list
 means nothing was lost.
+
+## Releasing
+
+A GitHub release publishes to npm (`.github/workflows/publish.yml`): set `version` in `package.json`, push, then
+`gh release create v<version> --generate-notes`. The tests run first, and the tag must match the version. A
+pre-release goes to the `next` tag. npm trusts the workflow file itself (trusted publishing), so there is no token.

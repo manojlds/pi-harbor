@@ -1,10 +1,26 @@
 {
-	"name": "pi-world",
-	"version": "0.0.0",
-	"private": true,
+	"name": "pi-harbor",
+	"version": "0.1.0",
+	"packageManager": "pnpm@12.10.1",
 	"type": "module",
 	"description": "Pi Durable sessions in one Postgres, driven by any number of servers",
 	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/manojlds/pi-harbor.git"
+	},
+	"homepage": "https://github.com/manojlds/pi-harbor#readme",
+	"keywords": [
+		"pi",
+		"pi-durable",
+		"agents",
+		"sessions",
+		"postgres",
+		"durable-execution"
+	],
+	"files": [
+		"dist"
+	],
 	"engines": {
 		"node": ">=24"
 	},
@@ -12,19 +28,29 @@
 		"db:up": "docker compose up -d --wait",
 		"db:down": "docker compose down",
 		"check": "tsc -p .",
-		"test": "vitest run"
+		"test": "vitest run",
+		"build": "node -e \"fs.rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
+		"smoke:package": "node scripts/smoke-package.ts"
 	},
 	"dependencies": {
+		"cron-parser": "^5.11.0",
+		"pg": "^8.13.0"
+	},
+	"peerDependencies": {
+		"@earendil-works/chord": "1.11.0",
+		"@earendil-works/pi-ai": "1.11.0",
+		"@earendil-works/pi-codemode": "1.11.0",
+		"@earendil-works/pi-durable": "1.11.0",
+		"@earendil-works/pi-env": "1.11.0",
+		"@earendil-works/pi-schema": "1.11.0"
+	},
+	"devDependencies": {
 		"@earendil-works/chord": "1.11.0",
 		"@earendil-works/pi-ai": "1.11.0",
 		"@earendil-works/pi-codemode": "1.11.0",
 		"@earendil-works/pi-durable": "1.11.0",
 		"@earendil-works/pi-env": "1.11.0",
 		"@earendil-works/pi-schema": "1.11.0",
-		"cron-parser": "^5.11.0",
-		"pg": "^8.13.0"
-	},
-	"devDependencies": {
 		"@types/node": "^24.0.0",
 		"@types/pg": "^8.11.0",
 		"typescript": "^5.9.0",
@@ -44,5 +70,62 @@
 		"./ai/opencode-go": "./src/re/opencode-go.ts",
 		"./codemode": "./src/re/codemode.ts",
 		"./durable/codemode": "./src/re/durable-codemode.ts"
+	},
+	"publishConfig": {
+		"access": "public",
+		"exports": {
+			".": {
+				"types": "./dist/index.d.ts",
+				"default": "./dist/index.js"
+			},
+			"./storage": {
+				"types": "./dist/storage.d.ts",
+				"default": "./dist/storage.js"
+			},
+			"./pg-storage": {
+				"types": "./dist/pg-storage.d.ts",
+				"default": "./dist/pg-storage.js"
+			},
+			"./import-sqlite": {
+				"types": "./dist/import-sqlite.d.ts",
+				"default": "./dist/import-sqlite.js"
+			},
+			"./durable": {
+				"types": "./dist/re/durable.d.ts",
+				"default": "./dist/re/durable.js"
+			},
+			"./durable/tools": {
+				"types": "./dist/re/tools.d.ts",
+				"default": "./dist/re/tools.js"
+			},
+			"./ai/models": {
+				"types": "./dist/re/models.d.ts",
+				"default": "./dist/re/models.js"
+			},
+			"./ai/faux": {
+				"types": "./dist/re/faux.d.ts",
+				"default": "./dist/re/faux.js"
+			},
+			"./schema": {
+				"types": "./dist/re/schema.d.ts",
+				"default": "./dist/re/schema.js"
+			},
+			"./context": {
+				"types": "./dist/re/context.d.ts",
+				"default": "./dist/re/context.js"
+			},
+			"./ai/opencode-go": {
+				"types": "./dist/re/opencode-go.d.ts",
+				"default": "./dist/re/opencode-go.js"
+			},
+			"./codemode": {
+				"types": "./dist/re/codemode.d.ts",
+				"default": "./dist/re/codemode.js"
+			},
+			"./durable/codemode": {
+				"types": "./dist/re/durable-codemode.d.ts",
+				"default": "./dist/re/durable-codemode.js"
+			}
+		}
 	}
 }

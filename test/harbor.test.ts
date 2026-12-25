@@ -1,21 +1,21 @@
 import { afterAll, describe, expect, it } from "vitest";
 import { demoAgent } from "../example/agent.ts";
-import { createWorld, type World } from "../src/index.ts";
+import { createHarbor, type Harbor } from "../src/index.ts";
 import { DATABASE_URL, newSessionId } from "./helpers.ts";
 
 /** The library as an app uses it: two servers in this process, on one database. */
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-const worlds: World[] = [];
+const harbors: Harbor[] = [];
 const AGENT = "demo-in-process";
 
-async function server(name: string): Promise<World> {
-	const world = createWorld({ connectionString: DATABASE_URL, name, pollMs: 100, leaseMs: 3000 });
+async function server(name: string): Promise<Harbor> {
+	const harbor = createHarbor({ connectionString: DATABASE_URL, name, pollMs: 100, leaseMs: 3000 });
 	// An agent of this test's own, so the servers of the other test files leave its sessions alone.
-	world.defineAgent(AGENT, demoAgent(world, name, { tickMs: 50, agent: AGENT }));
-	worlds.push(world);
-	await world.start();
-	return world;
+	harbor.defineAgent(AGENT, demoAgent(harbor, name, { tickMs: 50, agent: AGENT }));
+	harbors.push(harbor);
+	await harbor.start();
+	return harbor;
 }
 
 async function until<T>(what: string, check: () => Promise<T | false | undefined>, timeoutMs = 15_000): Promise<T> {
@@ -29,10 +29,10 @@ async function until<T>(what: string, check: () => Promise<T | false | undefined
 }
 
 afterAll(async () => {
-	await Promise.all(worlds.map((world) => world.stop()));
+	await Promise.all(harbors.map((harbor) => harbor.stop()));
 });
 
-describe("world", () => {
+describe("harbor", () => {
 	it("one session asks another and gets its answer", async () => {
 		const a = await server("a");
 		const b = await server("b");
@@ -57,7 +57,7 @@ describe("world", () => {
 	}, 30_000);
 
 	it("a schedule's inputs are delivered once each, with two servers looking", async () => {
-		const [a, b] = worlds as [World, World];
+		const [a, b] = harbors as [Harbor, Harbor];
 		const sessionId = newSessionId();
 		const fresh = `fresh-${newSessionId()}`;
 		await a.schedules.set(`same-${sessionId}`, { agent: AGENT, sessionId, content: "tick", everyMs: 300 });
@@ -96,7 +96,7 @@ describe("world", () => {
 	}, 30_000);
 
 	it("a schedule can run an action instead of sending an input", async () => {
-		const [a, b] = worlds as [World, World];
+		const [a, b] = harbors as [Harbor, Harbor];
 		const sessionId = newSessionId();
 		const id = `action-${sessionId}`;
 		await a.schedules.set(id, { agent: AGENT, sessionId, action: "note", content: JSON.stringify({ text: "tick" }), everyMs: 300 });
@@ -116,7 +116,7 @@ describe("world", () => {
 	}, 30_000);
 
 	it("a blob put through one server is read through the other", async () => {
-		const [a, b] = worlds as [World, World];
+		const [a, b] = harbors as [Harbor, Harbor];
 		const text = `snapshot ${newSessionId()}`;
 		const ref = await a.blobs.put(text, { contentType: "text/plain" });
 		expect(ref.key).toMatch(/^sha256:[0-9a-f]{64}$/);
@@ -133,8 +133,8 @@ describe("world", () => {
 });
 
 /** The task ID of the asker's one `ask` tool call, as its request ID carries it. */
-async function askTaskId(world: World, askerId: string): Promise<string> {
-	const row = await world.pool.query<{ request_id: string }>(
+async function askTaskId(harbor: Harbor, askerId: string): Promise<string> {
+	const row = await harbor.pool.query<{ request_id: string }>(
 		"SELECT request_id FROM pw_calls WHERE kind = 'pw.ask' AND request_id LIKE $1",
 		[`ask:${askerId}:%`],
 	);

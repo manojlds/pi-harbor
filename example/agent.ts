@@ -3,7 +3,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { createRegistry, defineDoc, defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { num, obj, str } from "@earendil-works/pi-schema";
-import type { AgentDefinition, World } from "../src/index.ts";
+import type { AgentDefinition, Harbor } from "../src/index.ts";
 
 /**
  * The demo agent, after `../pi-rivet/src/agent.ts`: a scripted model (no paid calls) and one slow tool
@@ -68,14 +68,14 @@ const Progress = defineDoc<{ ticks: Record<string, number> }>({
 	checkpointWhen: () => false,
 });
 
-export function demoRegistry(here: string, tickMs: number, session: { id: string; world: World; agent: string }) {
+export function demoRegistry(here: string, tickMs: number, session: { id: string; harbor: Harbor; agent: string }) {
 	const ask = defineTool({
 		name: "ask",
 		description: "Ask another session, wherever it runs, and wait for its answer",
 		parameters: obj({ session: str(), task: str() }),
 		replay: "safe",
 		execute: async (args, api) => {
-			const peer = await session.world.sessions.create(session.agent, { id: args.session });
+			const peer = await session.harbor.sessions.create(session.agent, { id: args.session });
 			// Keyed on this call, so a rerun after a crash finds the first ask instead of asking twice.
 			const answer = await peer.ask(args.task, { requestId: `ask:${session.id}:${api.taskId}` });
 			const text = answer.status === "done" ? answer.text : `unanswered: ${answer.reason}`;
@@ -110,10 +110,10 @@ export function demoRegistry(here: string, tickMs: number, session: { id: string
 
 /** The demo agent as a server defines it. `here` names the server in what it writes, so tests see who did what. */
 export const demoAgent =
-	(world: World, here: string, options: { tickMs: number; tokensPerSecond?: number; progressMs?: number; agent?: string }) =>
+	(harbor: Harbor, here: string, options: { tickMs: number; tokensPerSecond?: number; progressMs?: number; agent?: string }) =>
 	(session: { id: string }): AgentDefinition => ({
 		models: scriptedModels(here, options.tokensPerSecond),
-		registry: demoRegistry(here, options.tickMs, { id: session.id, world, agent: options.agent ?? "demo" }),
+		registry: demoRegistry(here, options.tickMs, { id: session.id, harbor, agent: options.agent ?? "demo" }),
 		model: MODEL,
 		settings:
 			options.progressMs === undefined

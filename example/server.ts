@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { ActionFailed, createWorld } from "../src/index.ts";
+import { ActionFailed, createHarbor } from "../src/index.ts";
 import { demoAgent } from "./agent.ts";
 
 /**
@@ -19,23 +19,23 @@ const number = (value: string | undefined) => (value === undefined ? undefined :
 const name = env.NAME ?? `server-${process.pid}`;
 const port = Number(env.PORT ?? 4001);
 
-const world = createWorld({
-	connectionString: env.DATABASE_URL ?? "postgres://world:world@127.0.0.1:55450/world",
+const harbor = createHarbor({
+	connectionString: env.DATABASE_URL ?? "postgres://harbor:harbor@127.0.0.1:55450/harbor",
 	name,
 	leaseMs: number(env.LEASE_MS),
 	pollMs: number(env.POLL_MS),
 	idleMs: number(env.IDLE_MS),
 	log: (event, fields) => console.log(JSON.stringify({ at: new Date().toISOString(), event, ...fields })),
 });
-world.defineAgent(
+harbor.defineAgent(
 	"demo",
-	demoAgent(world, name, {
+	demoAgent(harbor, name, {
 		tickMs: Number(env.TICK_MS ?? 1000),
 		tokensPerSecond: number(env.TOKENS_PER_SECOND),
 		progressMs: number(env.PROGRESS_MS),
 	}),
 );
-await world.start();
+await harbor.start();
 
 const server = createServer(async (request, response) => {
 	const send = (status: number, body: unknown) => {
@@ -54,12 +54,12 @@ const server = createServer(async (request, response) => {
 		const id = decodeURIComponent(match[1] as string);
 		const [, , rest, action] = match;
 		if (request.method === "GET" && rest === undefined) {
-			const session = world.sessions.get(id);
-			return send(200, { servedBy: world.owner, session: (await session.info()) ?? null, transcript: await session.transcript() });
+			const session = harbor.sessions.get(id);
+			return send(200, { servedBy: harbor.owner, session: (await session.info()) ?? null, transcript: await session.transcript() });
 		}
 		if (request.method === "GET" && rest === "stream") {
 			response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
-			const stop = await world.sessions.get(id).follow((event) => {
+			const stop = await harbor.sessions.get(id).follow((event) => {
 				response.write(`id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
 			});
 			const beat = setInterval(() => response.write(": beat\n\n"), 15_000);
@@ -73,14 +73,14 @@ const server = createServer(async (request, response) => {
 		const { content, input, requestId } = await body();
 		if (typeof requestId !== "string") return send(400, { error: "requestId is required" });
 		// The first message makes the session.
-		const session = await world.sessions.create("demo", { id });
+		const session = await harbor.sessions.create("demo", { id });
 		if (rest === "messages") {
 			if (typeof content !== "string") return send(400, { error: "content is required" });
 			await session.send(content, { requestId });
-			return send(202, { acceptedBy: world.owner });
+			return send(202, { acceptedBy: harbor.owner });
 		}
 		try {
-			return send(200, { servedBy: world.owner, result: await session.call(action as string, input, { requestId }) });
+			return send(200, { servedBy: harbor.owner, result: await session.call(action as string, input, { requestId }) });
 		} catch (error) {
 			if (error instanceof ActionFailed) return send(422, { error: error.message });
 			throw error;
@@ -89,12 +89,12 @@ const server = createServer(async (request, response) => {
 		send(500, { error: String(error) });
 	}
 });
-server.listen(port, "127.0.0.1", () => console.log(JSON.stringify({ event: "listening", host: world.owner, port })));
+server.listen(port, "127.0.0.1", () => console.log(JSON.stringify({ event: "listening", host: harbor.owner, port })));
 
 const shutdown = async () => {
 	server.close();
 	server.closeAllConnections();
-	await world.stop();
+	await harbor.stop();
 	process.exit(0);
 };
 process.on("SIGTERM", shutdown);

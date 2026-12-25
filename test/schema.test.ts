@@ -20,7 +20,7 @@ describe("schema", () => {
 			await migrate(pool);
 			expect(await version()).toBe(SCHEMA_VERSION);
 
-			// As the first pi-world left a database: the tables, no version, and none of the later steps.
+			// As the first pi-harbor left a database: the tables, no version, and none of the later steps.
 			await pool.query("DROP TABLE pw_schema");
 			await pool.query("ALTER TABLE pw_calls DROP COLUMN at");
 			await pool.query("INSERT INTO pw_calls (session_id, request_id, kind, input) VALUES ('s', 'r', 'k', '1')");
@@ -29,7 +29,7 @@ describe("schema", () => {
 			expect((await pool.query("SELECT at FROM pw_calls WHERE session_id = 's'")).rows[0]?.at).toBeInstanceOf(Date);
 
 			await pool.query("UPDATE pw_schema SET version = $1", [SCHEMA_VERSION + 1]);
-			await expect(migrate(pool)).rejects.toThrow(/Run a newer pi-world/);
+			await expect(migrate(pool)).rejects.toThrow(/Run a newer pi-harbor/);
 		} finally {
 			await pool.end();
 			await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);

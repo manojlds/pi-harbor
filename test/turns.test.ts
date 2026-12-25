@@ -3,7 +3,7 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 import { configure, createRegistry, defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { obj, str } from "@earendil-works/pi-schema";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createWorld, type Outcome, type World } from "../src/index.ts";
+import { createHarbor, type Outcome, type Harbor } from "../src/index.ts";
 import { textOf } from "../src/transcript.ts";
 import { closeTestPool, DATABASE_URL, newSessionId, testPool } from "./helpers.ts";
 
@@ -11,7 +11,7 @@ import { closeTestPool, DATABASE_URL, newSessionId, testPool } from "./helpers.t
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const outcomes = new Map<string, Outcome>();
-let world: World;
+let harbor: Harbor;
 
 async function until<T>(what: string, check: () => T | undefined | false | Promise<T | undefined | false>, timeoutMs = 15_000): Promise<T> {
 	const deadline = Date.now() + timeoutMs;
@@ -49,8 +49,8 @@ function models() {
 beforeAll(async () => {
 	const pool = await testPool();
 	await pool.query("CREATE TABLE IF NOT EXISTS test_notes (session_id text, text text CHECK (text <> 'refused'))");
-	world = createWorld({ connectionString: DATABASE_URL, name: "turns", pollMs: 100 });
-	world.defineAgent("turns", (session) => {
+	harbor = createHarbor({ connectionString: DATABASE_URL, name: "turns", pollMs: 100 });
+	harbor.defineAgent("turns", (session) => {
 		const hang = defineTool({
 			name: "hang",
 			description: "Wait until stopped",
@@ -101,11 +101,11 @@ beforeAll(async () => {
 			onSettled: ({ sessionId, requestId }, outcome) => void outcomes.set(`${sessionId}/${requestId}`, outcome),
 		};
 	});
-	await world.start();
+	await harbor.start();
 });
 
 afterAll(async () => {
-	await world.stop();
+	await harbor.stop();
 	await closeTestPool();
 });
 
@@ -120,7 +120,7 @@ describe("turns", { timeout: 20_000 }, () => {
 			const client = await pool.connect();
 			await client.query("BEGIN");
 			await client.query("INSERT INTO test_notes VALUES ($1, 'asked')", [id]);
-			const session = await world.sessions.create("turns", { id, on: client });
+			const session = await harbor.sessions.create("turns", { id, on: client });
 			await session.send("hello", { requestId: "r1", on: client });
 			// Nothing runs before the caller commits.
 			await sleep(200);
@@ -129,12 +129,12 @@ describe("turns", { timeout: 20_000 }, () => {
 			client.release();
 		}
 		expect(await settled(kept, "r1")).toMatchObject({ status: "done", text: "small: no tools" });
-		expect(await world.sessions.get(dropped).info()).toBeUndefined();
+		expect(await harbor.sessions.get(dropped).info()).toBeUndefined();
 		expect((await pool.query("SELECT 1 FROM test_notes WHERE session_id = $1", [dropped])).rowCount).toBe(0);
 	});
 
 	it("each input sets the model and tools of its own run", async () => {
-		const session = await world.sessions.create("turns", { id: newSessionId() });
+		const session = await harbor.sessions.create("turns", { id: newSessionId() });
 		await session.send("one", { requestId: "r1", data: { model: "large", tools: ["note"] } });
 		expect(await settled(session.id, "r1")).toMatchObject({ text: "large: note" });
 		await session.send("two", { requestId: "r2", data: { tools: ["hang", "helper"] } });
@@ -148,7 +148,7 @@ describe("turns", { timeout: 20_000 }, () => {
 	});
 
 	it("abort stops the run and its tool; the next input runs", async () => {
-		const session = await world.sessions.create("turns", { id: newSessionId() });
+		const session = await harbor.sessions.create("turns", { id: newSessionId() });
 		await session.send("hang on", { requestId: "r1", data: { tools: ["hang"] } });
 		const watched = await session.watch(() => {});
 		await until("the tool to run", () => watched.value.conversations.get(1)?.live?.tools?.some((tool) => tool.status === "running"));
@@ -163,7 +163,7 @@ describe("turns", { timeout: 20_000 }, () => {
 
 	it("a tool's commit carries the app's SQL, and shows nothing of it in the transcript", async () => {
 		const pool = await testPool();
-		const session = await world.sessions.create("turns", { id: newSessionId() });
+		const session = await harbor.sessions.create("turns", { id: newSessionId() });
 		const notes = async () => (await pool.query<{ text: string }>("SELECT text FROM test_notes WHERE session_id = $1", [session.id])).rows.map((row) => row.text);
 		await session.send("note first", { requestId: "r1", data: { tools: ["note"] } });
 		expect(await settled(session.id, "r1")).toMatchObject({ text: "tool said: noted" });
@@ -178,7 +178,7 @@ describe("turns", { timeout: 20_000 }, () => {
 		const pool = await testPool();
 		await pool.query("INSERT INTO pw_sessions (session_id, agent, owner, epoch, lease_until) VALUES ($1, $1, 'gone', 3, now() + interval '1 hour')", [agent]);
 		const answered: string[] = [];
-		const sole = createWorld({ connectionString: DATABASE_URL, name: "sole", pollMs: 50, sole: true });
+		const sole = createHarbor({ connectionString: DATABASE_URL, name: "sole", pollMs: 50, sole: true });
 		sole.defineAgent(agent, { models: models(), registry: createRegistry(), model: { provider: "faux", modelId: "small" }, onSettled: (_context, outcome) => void answered.push(outcome.status) });
 		await sole.start();
 		await sole.sessions.get(agent).send("hello");
@@ -192,7 +192,7 @@ describe("turns", { timeout: 20_000 }, () => {
 	});
 
 	it("a watch shows child conversations too, and one started later catches up", async () => {
-		const session = await world.sessions.create("turns", { id: newSessionId() });
+		const session = await harbor.sessions.create("turns", { id: newSessionId() });
 		let told = 0;
 		const watched = await session.watch(() => told++);
 		expect(watched.value.conversations.size).toBe(0);
@@ -205,7 +205,7 @@ describe("turns", { timeout: 20_000 }, () => {
 		expect(told).toBeGreaterThan(1);
 		const late = await session.watch(() => {});
 		watched.stop();
-		const fresh = createWorld({ connectionString: DATABASE_URL, name: "viewer" });
+		const fresh = createHarbor({ connectionString: DATABASE_URL, name: "viewer" });
 		const elsewhere = await fresh.sessions.get(session.id).watch(() => {});
 		expect([...elsewhere.value.conversations.values()].map((each) => each.entries)).toEqual([...late.value.conversations.values()].map((each) => each.entries));
 		late.stop();

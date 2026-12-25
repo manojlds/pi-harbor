@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { migrate } from "../src/storage.ts";
 
-export const DATABASE_URL = process.env.PI_WORLD_DATABASE_URL ?? "postgres://world:world@127.0.0.1:55450/world";
+export const DATABASE_URL = process.env.PI_HARBOR_DATABASE_URL ?? "postgres://harbor:harbor@127.0.0.1:55450/harbor";
 
 let pool: pg.Pool | undefined;
 
