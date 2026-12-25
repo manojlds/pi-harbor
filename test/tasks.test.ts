@@ -145,6 +145,28 @@ describe("tasks on two servers", { timeout: 30_000 }, () => {
 		await answered(id, 'echo: Background task "tasks-worker" finished:');
 	});
 
+	const lines = async (id: string) => (await client.sessions.get(id).transcript()).filter((line) => line.kind === "pi.user" || line.kind === "pi.assistant").map((line) => (line.text?.startsWith("Background task") ? "report" : line.kind));
+	const bothDone = (id: string) => until("both tasks", async () => (await client.tasks.list({ under: id, kind: "agent" })).filter((task) => task.status === "done").length === 2);
+
+	it("tells a busy agent of all tasks that ended meanwhile at once, in the run it is on", async () => {
+		const id = await send("background worker one; background worker two; slow 2000");
+		await bothDone(id);
+		await until("the reports", async () => (await lines(id)).filter((line) => line === "report").length === 2);
+		await answered(id, "echo: Background task");
+		// The call, both reports with its result, and one answer to it all.
+		expect(await lines(id)).toEqual(["pi.user", "pi.assistant", "report", "report", "pi.assistant"]);
+	});
+
+	it("keeps what tasks reported to an agent that was stopped for its next input, and lets it go meanwhile", async () => {
+		const id = await send("background worker one; background worker two; hang");
+		await bothDone(id);
+		await sleep(300);
+		await client.sessions.get(id).abort();
+		await letGo(id);
+		expect(await client.sessions.get(id).ask("hello")).toMatchObject({ status: "done" });
+		expect((await lines(id)).filter((line) => line === "report")).toHaveLength(2);
+	});
+
 	it("a task is started once per id, waited for from outside, and its nesting has an end", async () => {
 		const id = newSessionId();
 		await client.tasks.start({ agent: `${PREFIX}worker`, content: "hello" }, { id });

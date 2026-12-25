@@ -70,6 +70,30 @@ import { obj, str } from "pi-harbor/schema";
 If your app imports `@earendil-works/...` packages itself, add those to its own dependencies at exactly the version
 pi-harbor names in its `peerDependencies`: both must load the same copy of Pi Durable, or no turn runs.
 
+## Try your agents
+
+```ts
+// agents.ts
+import type { Harbor } from "pi-harbor";
+
+export default (harbor: Harbor) => {
+	harbor.defineAgent("assistant", { models, registry, model });
+};
+export const examples = ["What can you do?"]; // optional: messages to begin with
+```
+
+```sh
+DATABASE_URL=postgres://... npx pi-harbor dev agents.ts   # http://localhost:4000
+```
+
+A page to chat with them: answers as they are written, agents at work in the background, questions and approvals, and what
+each agent cost and how full its context is. `pi-harbor --help` has the options. `startDevServer(harbor)` from
+`pi-harbor/dev` does the same from code.
+
+It is for development: it has no sign-in and listens on this machine only. Give it a database of its own. On that of a
+running app it would also work on the app's sessions of agents with the same names. For users, build your page on
+[the chat endpoint](#chats-over-http). `pnpm run dev` in this repository runs it with the agents of `example/agents.ts`.
+
 ## Run
 
 ```sh
@@ -212,6 +236,8 @@ execute: async (args, api, context) => {
 - An agent's task runs in a session of its own whose id is the task's, so `sessions.get(task.id).follow()` shows it.
   With `session: <an earlier task's runsIn>` it goes on in that one instead, after what is already asked there.
   Cancelling a task that is running also drops the follow-ups queued behind it; cancelling a queued one drops only it.
+- An agent that is busy when background tasks end hears of all of them at once, at its next step. Stopping it does not lose
+  them: they come with its next input.
 - Stopping a session cancels what it waits for, and so on down; background tasks go on. Deleting it deletes theirs.
 - `harbor.tasks.start(...)` starts one from outside a session, and `wait(id)` waits for its end.
 - Tasks nest at most 10 deep. Without a `group` there is no limit on how many run at once.
@@ -326,8 +352,6 @@ await client.send(id, "And their prices");
   thinking and the model's error texts stay on the server. `show` changes or leaves out a message.
 - **Other sites** cannot act for a signed-in user: requests that change something must be JSON, and no CORS is answered.
   Limit how often a user may send in front of it: it does not.
-- `node example/chat.ts` is a page with a sign-in, on http://127.0.0.1:4010: chats, background work, questions, and what
-  each agent cost and how full its context is. It runs on a scripted model; `CHAT_MODEL` picks a real one.
 
 ## Cost and context
 

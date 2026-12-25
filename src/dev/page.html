@@ -16,7 +16,7 @@
 	* { box-sizing: border-box; }
 	[hidden] { display: none !important; }
 	body { margin: 0; height: 100dvh; overflow: hidden; }
-	button, input, textarea { font: inherit; color: inherit; }
+	button, input, textarea, select { font: inherit; color: inherit; }
 	button { cursor: pointer; border: 0; background: none; border-radius: 10px; padding: 0 12px; min-height: 36px; }
 	button:hover { background: var(--raised); }
 	button:disabled { opacity: 0.45; cursor: default; }
@@ -35,13 +35,6 @@
 	.face::before, .face::after { content: ""; position: absolute; top: 43%; width: 10%; height: 11%; border-radius: 50%; background: #354134; }
 	.face::before { left: 33%; } .face::after { left: 56%; }
 
-	/* Sign in */
-	#signin { height: 100%; display: grid; place-content: center; justify-items: center; padding: 24px; background: radial-gradient(ellipse at 50% 45%, var(--sage), transparent 60%); }
-	#signin form { display: grid; gap: 14px; justify-items: center; text-align: center; width: min(360px, 88vw); }
-	#signin .face { --size: 84px; margin-bottom: 10px; box-shadow: 0 16px 40px #47552c26; }
-	#signin h1 { font-size: 34px; letter-spacing: -1.4px; line-height: 1.2; }
-	#signin input { width: 100%; margin-top: 8px; }
-	#signin button { width: 100%; min-height: 44px; }
 	input { border: 1px solid var(--line); border-radius: 12px; background: var(--page); padding: 10px 14px; min-width: 0; font-size: 16px; }
 
 	/* Frame */
@@ -59,8 +52,7 @@
 	#chats button::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--ring); flex: none; }
 	#chats span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	#chats [aria-current="true"] { background: var(--sage); color: var(--ink); font-weight: 500; }
-	#who { border-top: 1px solid var(--line); margin-top: 12px; padding: 12px 0 0 12px; display: flex; justify-content: space-between; align-items: center; }
-	#who span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+	#note { border-top: 1px solid var(--line); margin-top: 12px; padding: 12px 0 0 12px; }
 
 	/* Conversation */
 	#middle { grid-area: 2 / 2; display: flex; flex-direction: column; min-width: 0; min-height: 0; position: relative; }
@@ -135,6 +127,8 @@
 	#say { display: block; width: 100%; border: 0; outline: 0; resize: none; background: none; field-sizing: content; min-height: 50px; max-height: 220px; padding: 10px 18px 4px; font-size: 16px; line-height: 1.6; }
 	::placeholder { color: var(--muted); opacity: 0.8; }
 	#bar { display: flex; align-items: center; gap: 6px; padding: 4px 8px 8px 18px; min-height: 48px; }
+	#agent { font-size: 12px; font-weight: 500; border: 0; background: none; color: inherit; margin-left: -4px; min-height: 36px; border-radius: 10px; }
+	#agent option { background: var(--page); }
 	#model { margin-right: auto; font-size: 12px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	#meter { display: flex; align-items: center; gap: 8px; padding: 0 4px 0 10px; min-height: 40px; font-size: 12px; font-weight: 500; color: var(--muted); }
 	#submit, #stop { width: 36px; height: 36px; border-radius: 50%; padding: 0; display: grid; place-items: center; margin-left: 4px; }
@@ -186,24 +180,21 @@
 	}
 </style>
 
-<div id="signin" hidden>
-	<form><span class="face"></span><p class="eyebrow">An example of pi-harbor</p><h1>Come on in.</h1><p class="quiet">Any name will do. There is no password, so keep this page to yourself.</p><input id="name" aria-label="Your name" placeholder="Your name" required autocomplete="username" /><button class="main">Sign in</button></form>
-</div>
-<div id="app" hidden>
+<div id="app">
 	<header id="top"><button class="square" id="menu" aria-label="Show or hide your conversations"></button><span class="brand"><b>h</b>Harbor</span><button class="square" id="theme"></button></header>
 	<div id="shade"></div>
-	<nav id="side" aria-label="Your conversations"><button class="outline" id="new">New conversation</button><h2>Conversations</h2><div id="chats"></div><div id="who"><span class="quiet"></span><button class="quiet" id="sign-out">Sign out</button></div></nav>
+	<nav id="side" aria-label="Your conversations"><button class="outline" id="new">New conversation</button><h2>Conversations</h2><div id="chats"></div><p class="quiet" id="note">For development. It has no sign-in.</p></nav>
 	<main id="middle">
-		<header id="title"><span class="face"></span><div><strong>Chat with Harbor</strong><span class="quiet"></span></div><button id="delete">Delete</button></header>
+		<header id="title"><span class="face"></span><div><strong></strong><span class="quiet"></span></div><button id="delete">Delete</button></header>
 		<div id="scroll"><div id="messages" aria-live="polite"></div></div>
-		<section id="start"><span class="face"></span><p class="eyebrow">One assistant, many agents</p><h1>What would you like to work on?</h1><p>Ask Harbor. It hands research to other agents and tells you what each one costs.</p></section>
+		<section id="start"><span class="face"></span><p class="eyebrow" id="which"></p><h1>What would you like to work on?</h1><p>See your agents work, what each one costs and how full its context is.</p></section>
 		<div id="composer">
 			<div id="asks"></div>
 			<details id="work" hidden><summary><i class="pulse"></i><span></span></summary><ul></ul></details>
 			<form id="send">
-				<div id="to">Chatting with Harbor</div>
-				<textarea id="say" rows="1" aria-label="Message" placeholder="Message Harbor…"></textarea>
-				<div id="bar"><span id="model"></span><button type="button" id="meter" aria-controls="usage" hidden></button><button type="button" class="main" id="stop" aria-label="Stop the answer" hidden></button><button class="main" id="submit" aria-label="Send message" disabled></button></div>
+				<div id="to"></div>
+				<textarea id="say" rows="1" aria-label="Message"></textarea>
+				<div id="bar"><select id="agent" aria-label="Agent"></select><span id="model"></span><button type="button" id="meter" aria-controls="usage" hidden></button><button type="button" class="main" id="stop" aria-label="Stop the answer" hidden></button><button class="main" id="submit" aria-label="Send message" disabled></button></div>
 			</form>
 		</div>
 		<div id="ideas"></div>
@@ -225,8 +216,10 @@
 		node.append(...children);
 		return node;
 	};
+	const { agents: AGENTS, examples: EXAMPLES } = await (await fetch("/dev.json")).json();
 	let id;
 	let state;
+	const agentName = () => (id === undefined ? $("agent").value : (state?.agent ?? ""));
 	let unfollow = () => {};
 
 	const dollars = (cost) => (cost === 0 ? "$0" : cost < 0.0001 ? "<$0.0001" : `$${cost.toFixed(cost < 1 ? 4 : 2)}`);
@@ -275,7 +268,7 @@
 		const [head, , ...rows] = text.split("\n");
 		return el("div", { className: "table" }, el("table", {}, el("thead", {}, el("tr", {}, ...cells(head).map((cell) => el("th", {}, ...cell)))), el("tbody", {}, ...rows.map((row) => el("tr", {}, ...cells(row).map((cell) => el("td", {}, ...cell)))))));
 	}
-	const answer = (nodes, first) => el("div", { className: `message${first ? "" : " more"}` }, ...(first ? [el("span", { className: "face" }), el("span", { className: "by", textContent: "Harbor" })] : []), el("div", { className: "body" }, ...nodes));
+	const answer = (nodes, first) => el("div", { className: `message${first ? "" : " more"}` }, ...(first ? [el("span", { className: "face" }), el("span", { className: "by", textContent: agentName() })] : []), el("div", { className: "body" }, ...nodes));
 	/** `first`: the assistant's first since someone else spoke, which says who it is. */
 	function messageNode(message, first) {
 		if (message.role === "user") return el("div", { className: "message user" }, el("p", { textContent: message.text }));
@@ -313,7 +306,6 @@
 		for (const node of old.values()) node.remove();
 	}
 
-	const EXAMPLES = ["Research Rotterdam, Singapore", "Ask me which harbor I like most", "Publish Hello everyone", "Write 400 words about harbors"];
 	const FAILURES = { aborted: "Stopped.", model_error: "The model failed. Send your message again to retry.", turn_limit: "Stopped after the most steps one answer may take." };
 
 	/** Whether the end is in view: then it stays so, whatever is added and however the window changes. */
@@ -329,6 +321,12 @@
 		$("middle").classList.toggle("start", id === undefined);
 		$("start").hidden = $("ideas").hidden = id !== undefined;
 		$("title").querySelector(".quiet").textContent = title;
+		const name = agentName();
+		$("title").querySelector("strong").textContent = name && `Chat with ${name}`;
+		$("which").textContent = AGENTS.length === 1 ? name : `${AGENTS.length} agents`;
+		$("to").textContent = name ? `Chatting with ${name}` : "\u00a0";
+		$("say").placeholder = `Message ${name}…`;
+		$("agent").hidden = id !== undefined || AGENTS.length < 2;
 		const first = (at) => messages[at - 1]?.role !== "assistant";
 		list($("messages"), [
 			...messages.map((message, at) => [message.id, [message, first(at)], () => messageNode(message, first(at))]),
@@ -391,7 +389,7 @@
 	function agentNode({ label, status, model, context, cost, tokens }, depth) {
 		const details = [STATUS[status], model?.replace(/^.*?\//, ""), tokens.total ? `${short.format(tokens.total)} tokens` : undefined, context?.window ? `${short.format(context.window)} context` : undefined].filter(Boolean);
 		const node = el("li", {}, circle(context),
-			el("div", { style: "min-width: 0" }, el("span", { className: "name" }, ...(status === "working" ? [el("i", { className: "pulse", title: "Working" })] : []), el("span", { textContent: depth === 0 ? "Harbor" : label, title: label })), el("span", { className: "quiet num", textContent: details.join(" · ") || "starting" })),
+			el("div", { style: "min-width: 0" }, el("span", { className: "name" }, ...(status === "working" ? [el("i", { className: "pulse", title: "Working" })] : []), el("span", { textContent: depth === 0 ? agentName() : label, title: label })), el("span", { className: "quiet num", textContent: details.join(" · ") || "starting" })),
 			el("span", { className: "cost num", textContent: dollars(cost) }));
 		node.style.paddingLeft = `${Math.min(depth, 4) * 20}px`;
 		return node;
@@ -428,28 +426,13 @@
 		await listChats();
 	}
 	async function start() {
-		try {
-			const { chats } = await client.list();
-			$("signin").hidden = true;
-			$("app").hidden = false;
-			$("who").querySelector("span").textContent = `Signed in as ${(await (await fetch("/me")).json()).name}`;
-			await open(chats[0]?.id);
-		} catch (error) {
-			if (error.status !== 401) throw error;
-			$("signin").hidden = false;
-			$("app").hidden = true;
-		}
+		await open((await client.list()).chats[0]?.id);
 	}
 	async function say(content) {
 		near = true;
 		if (id) await client.send(id, content);
-		else await open((await client.create({ content })).id);
+		else await open((await client.create({ content, agent: $("agent").value })).id);
 	}
-	$("signin").querySelector("form").onsubmit = async (event) => {
-		event.preventDefault();
-		await fetch("/sign-in", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: $("name").value }) });
-		await start();
-	};
 	$("send").onsubmit = async (event) => {
 		event.preventDefault();
 		const content = $("say").value;
@@ -481,11 +464,6 @@
 		await client.remove(gone);
 		await listChats();
 	};
-	$("sign-out").onclick = async () => {
-		unfollow();
-		await fetch("/sign-out", { method: "POST" });
-		await start();
-	};
 	const THEMES = { system: "light dark", light: "light", dark: "dark" };
 	const theme = (name) => {
 		localStorage.setItem("theme", name);
@@ -495,6 +473,8 @@
 		$("theme").onclick = () => theme({ system: "light", light: "dark", dark: "system" }[name]);
 	};
 	theme(localStorage.getItem("theme") in THEMES ? localStorage.getItem("theme") : "system");
+	$("agent").append(...AGENTS.map((name) => el("option", { textContent: name })));
+	$("agent").onchange = render;
 	$("menu").append(icon("menu"));
 	$("new").prepend(icon("plus"));
 	$("submit").append(icon("up"));

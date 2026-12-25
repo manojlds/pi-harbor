@@ -7,10 +7,10 @@ import { approvals, delegateTool, type Harbor, questionTool } from "../src/index
 import { textOf } from "../src/transcript.ts";
 
 /**
- * The agents behind the chat page: an assistant that hands research to researchers, who have a checker each.
+ * The agents of the example: an assistant that hands research to researchers, who have a checker each.
  *
- * On a scripted model, with made-up prices, unless `model` names one of OpenCode Go (`OPENCODE_API_KEY`), which costs
- * money. The script knows `research <a>, <b>, ...`, `ask <question>`, `publish <text>` and `write <words>`.
+ * `pnpm run dev` opens the page. They run on a scripted model with made-up prices, unless `CHAT_MODEL` names one of
+ * OpenCode Go, such as `hy4-flash` (needs `OPENCODE_API_KEY`), which costs money. The script knows `research <a>, <b>, ...`, `ask <question>`, `publish <text>` and `write <words>`.
  */
 export function defineChatAgents(harbor: Harbor, options: { prefix?: string; model?: string; tokensPerSecond?: number } = {}): void {
 	const { prefix = "", model, tokensPerSecond = 60 } = options;
@@ -41,6 +41,9 @@ export function defineChatAgents(harbor: Harbor, options: { prefix?: string; mod
 	});
 	harbor.defineAgent(name("checker"), () => ({ ...use("checker", "small"), registry: createRegistry(), maxTurns: 3, instructions: "You check a statement and answer in one or two sentences." }));
 }
+
+export default (harbor: Harbor) => defineChatAgents(harbor, { model: process.env.CHAT_MODEL });
+export const examples = ["Research Rotterdam, Singapore", "Ask me which harbor I like most", "Publish Hello everyone", "Write 400 words about harbors"];
 
 const realModels = (): Models => {
 	const models = createModels();

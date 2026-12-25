@@ -3,7 +3,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { createRegistry } from "@earendil-works/pi-durable";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { defineChatAgents } from "../example/chat-agents.ts";
+import { defineChatAgents } from "../example/agents.ts";
 import { createChatEndpoint } from "../src/chat.ts";
 import { type ChatState, createChatClient } from "../src/chat-client.ts";
 import { applyPatch, patchOf } from "../src/chat-state.ts";

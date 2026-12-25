@@ -6,7 +6,7 @@ import { type DocumentId, type EntryRecord, ROOT_CONVERSATION_ID } from "@earend
 import { type ChatAgentUsage, type ChatInfo, type ChatMessage, type ChatPatch, type ChatState, type ChatTask, type ChatUsage, patchOf, type QueuedMessage } from "./chat-state.ts";
 import type { SessionWatch } from "./feed.ts";
 import type { Harbor } from "./harbor.ts";
-import { INPUT_KIND, type StoredInput } from "./host.ts";
+import { INPUT_KIND, REPORT, type StoredInput } from "./host.ts";
 import { PgStorage } from "./pg-storage.ts";
 import type { ApprovalRequest, TaskInfo } from "./tasks.ts";
 import { textOf } from "./transcript.ts";
@@ -132,7 +132,7 @@ export function createChatEndpoint(harbor: Harbor, options: ChatOptions): ChatEn
 		const model = entry.model?.[0] as { content?: unknown; stopReason?: string } | undefined;
 		const text = textOf(model?.content);
 		if (entry.kind === "pi.user") {
-			if (requestId?.startsWith("task:")) return { id: entry.id, role: "task", text, taskId: requestId.slice("task:".length) };
+			if (requestId?.startsWith(REPORT)) return { id: entry.id, role: "task", text, taskId: requestId.slice(REPORT.length) };
 			return { id: entry.id, role: "user", text, ...(requestId === undefined ? {} : { requestId }) };
 		}
 		if (entry.kind !== "pi.assistant") return undefined;
@@ -149,13 +149,13 @@ export function createChatEndpoint(harbor: Harbor, options: ChatOptions): ChatEn
 	const queuedIn = async (sessionId: string, last: number): Promise<QueuedMessage[]> => {
 		for (let tries = 1; ; tries++) {
 			const waiting = await pool.query<{ request_id: string; input: string | null; entry: string | null; id: string | null }>(
-				`SELECT c.request_id, c.input, NULL AS entry, NULL AS id FROM ph_calls c WHERE c.session_id = $1 AND c.kind = $2 AND c.status IN ('pending', 'parked') AND c.request_id NOT LIKE 'task:%'
+				`SELECT c.request_id, c.input, NULL AS entry, NULL AS id FROM ph_calls c WHERE c.session_id = $1 AND c.kind = $2 AND c.status IN ('pending', 'parked') AND c.request_id NOT LIKE '${REPORT}%'
 				   AND NOT EXISTS (SELECT 1 FROM ph_submissions s WHERE s.session_id = c.session_id AND s.conversation_id = $3 AND s.request_id = c.request_id)
 				 UNION ALL
-				 SELECT s.request_id, NULL, NULL, s.id::text FROM ph_submissions s WHERE s.session_id = $1 AND s.conversation_id = $3 AND s.status = 'queued' AND s.request_id NOT LIKE 'task:%'
+				 SELECT s.request_id, NULL, NULL, s.id::text FROM ph_submissions s WHERE s.session_id = $1 AND s.conversation_id = $3 AND s.status = 'queued' AND s.request_id NOT LIKE '${REPORT}%'
 				 UNION ALL
 				 SELECT s.request_id, NULL, e.record, s.id::text FROM ph_entries e JOIN ph_submissions s ON s.session_id = e.session_id AND s.conversation_id = e.conversation_id AND s.record::json ->> 'entry' = e.id::text
-				 WHERE e.session_id = $1 AND e.conversation_id = $3 AND e.id > $4 AND s.request_id NOT LIKE 'task:%'`,
+				 WHERE e.session_id = $1 AND e.conversation_id = $3 AND e.id > $4 AND s.request_id NOT LIKE '${REPORT}%'`,
 				[sessionId, INPUT_KIND, ROOT_CONVERSATION_ID, last],
 			);
 			const found: (QueuedMessage & { at: number })[] = [];

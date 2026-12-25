@@ -1,6 +1,6 @@
 // The package as someone installs it: the packed tarball in an empty project, every entry point loaded by plain Node
 // and type-checked by a strict consumer. `node scripts/smoke-package.ts pi-harbor-<version>.tgz`
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -26,6 +26,31 @@ export const session: Promise<Session> = harbor.sessions.create("agent");
 harbor.sessions.nothing();\n`);
 	run("npx", "tsc", "--noEmit", "--strict", "--skipLibCheck", "--target", "es2024", "--module", "nodenext", "--types", "node", "use.ts");
 	console.log("types resolve");
+
+	// The installed command, with an agent of the project's own, if there is a database to try it on.
+	if (process.env.SMOKE_DATABASE_URL !== undefined) {
+		writeFileSync(join(directory, "agents.ts"), `import type { Harbor } from "pi-harbor";
+import { createModels } from "pi-harbor/ai/models";
+import { createRegistry } from "pi-harbor/durable";
+export default (harbor: Harbor) => harbor.defineAgent("smoke", { models: createModels(), registry: createRegistry(), model: { provider: "none", modelId: "none" } });\n`);
+		const dev = spawn(join(directory, "node_modules/.bin/pi-harbor"), ["dev", "agents.ts", "--port", "0"], { cwd: directory, env: { ...process.env, DATABASE_URL: process.env.SMOKE_DATABASE_URL }, stdio: ["ignore", "pipe", "inherit"] });
+		try {
+			const url = await new Promise<string>((resolve, reject) => {
+				dev.stdout.on("data", (text) => {
+					const found = /http:\S+/.exec(String(text))?.[0];
+					if (found !== undefined) resolve(found);
+				});
+				dev.once("exit", (code) => reject(new Error(`pi-harbor dev ended with ${code}`)));
+			});
+			for (const path of ["/", "/dev.json", "/client/chat-client.js", "/client/chat-state.js", "/client/chat-state.ts", "/fonts/manrope.woff2", "/fonts/dm-sans.woff2", "/chats"]) {
+				const { status } = await fetch(url + path);
+				if (status !== 200) throw new Error(`${path}: ${status}`);
+			}
+			console.log("pi-harbor dev serves its page");
+		} finally {
+			dev.kill();
+		}
+	}
 } finally {
 	rmSync(directory, { recursive: true, force: true });
 }

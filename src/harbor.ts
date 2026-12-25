@@ -184,6 +184,11 @@ export class Harbor {
 		return this;
 	}
 
+	/** The agents this server defines. */
+	get agents(): readonly string[] {
+		return [...this.#agents.keys()];
+	}
+
 	/** Make the tables if needed, and start running sessions and hearing changes. */
 	async start(): Promise<void> {
 		await migrate(this.pool);

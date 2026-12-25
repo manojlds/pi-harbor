@@ -21,6 +21,8 @@ export const CALLS_CHANNEL = "ph_calls";
 export const DONE_CHANNEL = "ph_done";
 /** The kind of call that `send()` stores: an input to the session's root conversation. */
 export const INPUT_KIND = "ph.input";
+/** Begins the request ID of the input that tells a session how its background task ended. */
+export const REPORT = "task:";
 /** The kind of call that `ask()` stores: an input whose answer is the call's result. */
 export const ASK_KIND = "ph.ask";
 /** The kind of call that `abort()` stores: stop what the session is doing. */
@@ -203,6 +205,9 @@ export const WAITING = `(c.owner IS NULL OR c.lease_until < now()) AND (c.active
 	OR EXISTS (SELECT 1 FROM ph_calls i WHERE i.session_id = c.session_id AND i.status = 'pending'))`;
 
 type CallRow = { id: string; session_id: string; request_id: string; kind: string; input: string };
+
+/** Reports join the run under way at its next step, all that came by then, instead of a run each. */
+const isReport = (call: { kind: string; request_id: string }) => call.kind === INPUT_KIND && call.request_id.startsWith(REPORT);
 
 /**
  * One server's share of the sessions in a Postgres. Any number of hosts run against one database: each claims the
@@ -389,7 +394,7 @@ export class SessionHost {
 				{
 					models: agent.models,
 					registry: gate.guard(agent.registry),
-					settings: agent.settings,
+					settings: { steeringMode: "all", ...agent.settings },
 					env: agent.env,
 					onWake: (wake) => {
 						if (held === undefined) early = wake;
@@ -594,7 +599,7 @@ export class SessionHost {
 	async #admit(held: Held, call: CallRow, input: StoredInput) {
 		const { content, data } = typeof input === "string" ? { content: input, data: undefined } : input;
 		const { onInput } = held.agent;
-		const draft = { type: "input", content, requestId: call.request_id, ...(call.kind === TASK_KIND ? { whenBusy: "followUp" as const } : {}) } as const;
+		const draft = { type: "input", content, requestId: call.request_id, ...(isReport(call) ? { whenBusy: "steer", onAbort: "keep" } as const : { whenBusy: "followUp" } as const) } as const;
 		if (onInput === undefined) return held.root.submit(draft, context);
 		const id = await held.root.commit(async (tx) => {
 			const before = await tx.submissionByRequest(held.root.id, call.request_id);

@@ -5,7 +5,7 @@ import { defineExtension, defineSignal, defineTool, hook, ToolTask } from "@eare
 import type { SignalKey, SignalState, SignalToken, TaskId } from "@earendil-works/pi-durable";
 import { bool, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { ClientBase, Pool } from "pg";
-import { ABORT_KIND, CALLS_CHANNEL, DONE_CHANNEL, INPUT_KIND, SIGNAL_KIND, TASK_KIND } from "./host.ts";
+import { ABORT_KIND, CALLS_CHANNEL, DONE_CHANNEL, INPUT_KIND, REPORT, SIGNAL_KIND, TASK_KIND } from "./host.ts";
 
 type Sql = Pick<ClientBase, "query">;
 type JsonObject = { readonly [key: string]: JsonValue };
@@ -260,7 +260,7 @@ export async function settleTask(sql: Sql, id: string, outcome: TaskOutcome, hel
 			RETURNING id, session_id, runs_in, label, waiter, key, notify, held),
 		 told AS (
 			INSERT INTO ph_calls (session_id, request_id, kind, input)
-			SELECT session_id, 'task:' || id,
+			SELECT session_id, '${REPORT}' || id,
 				CASE notify WHEN 'signal' THEN '${SIGNAL_KIND}' ELSE '${INPUT_KIND}' END,
 				CASE notify WHEN 'signal' THEN json_build_object('waiter', waiter, 'key', key, 'id', id)::text
 					ELSE json_build_object('content', 'Background task "' || label || '" ' || $4::text, 'data', json_build_object('taskId', id))::text END
