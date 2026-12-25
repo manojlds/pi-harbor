@@ -2,8 +2,14 @@
 
 A library for running [Pi Durable](https://github.com/earendil-works/pi/tree/main/packages/durable) agents as
 sessions in one Postgres, on any number of servers. A session is one piece of agent work (a thread, a task
-attempt); whichever server is up runs it, and another continues it if that server dies. Experimental: a spike that
-grew an API.
+attempt); whichever server is up runs it, and another continues it if that server dies.
+
+It has chats over HTTP with your own sign-in, agents that hand work to other agents, workflows the model writes, questions
+and approvals that wait for days, and agents served over MCP.
+
+**Status:** young, before 1.0. The tests kill servers, cut database connections and redeploy under load, but it has not
+yet had long use in production, and a minor version may change the API. A newer version upgrades the database by itself,
+and older ones then refuse to open it: upgrade all servers together, and back up first.
 
 ```ts
 import { createHarbor } from "pi-harbor";

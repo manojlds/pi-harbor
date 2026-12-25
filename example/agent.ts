@@ -104,7 +104,7 @@ export function demoRegistry(here: string, tickMs: number, session: { id: string
 		},
 	});
 	const registry = createRegistry();
-	registry.install(defineExtension({ name: "spike", tools: [wait, ask] }));
+	registry.install(defineExtension({ name: "demo", tools: [wait, ask] }));
 	return registry;
 }
 
