@@ -410,7 +410,7 @@ export function delegateTool(
 			const spec = { agent, content: task, ...(title?.trim() ? { label: title.trim().slice(0, 100) } : {}) };
 			if (always || background === true) {
 				await session.tasks.background(api, "background", spec);
-				return { output: [{ type: "text", text: `${agent} is working on it in the background. Its answer will arrive as a message.` }] };
+				return { output: [{ type: "text", text: `${agent} is working on it in the background. Its answer will arrive as a message, which starts a new turn for you. If only that is left to wait for, end your turn now with a short word to the user: do not ask them anything, start the same work again, or do it yourself.` }] };
 			}
 			const ran = await session.tasks.run(api, { task: spec }, context, { timeoutMs: options.timeoutMs });
 			if (ran.park !== undefined) return ran.park;
@@ -429,7 +429,7 @@ export function delegateTool(
 export function questionTool(session: WithTasks, options: { /** Default `ask_user`. */ readonly name?: string; readonly timeoutMs?: number } = {}) {
 	return defineTool({
 		name: options.name ?? "ask_user",
-		description: "Ask the user a question and wait for the answer. Only for what you cannot find out or decide yourself.",
+		description: "Ask the user a question and wait for the answer. Only for what you cannot go on without and cannot find out or decide yourself: until they answer, nothing else reaches you, not even the answers of agents.",
 		parameters: obj({ question: str() }),
 		replay: "safe",
 		execute: async ({ question }, api, context) => {

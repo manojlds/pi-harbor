@@ -80,6 +80,11 @@
 	pre, code { font: 12.5px/1.6 ui-monospace, monospace; background: var(--raised); border-radius: 6px; }
 	code { padding: 2px 5px; }
 	pre { margin: 0; padding: 12px 14px; overflow-x: auto; border-radius: 10px; }
+	.table { overflow-x: auto; border: 1px solid var(--line); border-radius: 12px; }
+	table { border-collapse: collapse; width: 100%; font-size: 13.5px; line-height: 1.55; }
+	th, td { text-align: left; vertical-align: top; padding: 9px 14px; min-width: 110px; }
+	th { font-weight: 600; background: var(--side); }
+	tr + tr td, tbody td { border-top: 1px solid var(--line); }
 	.message.user { justify-self: end; max-width: min(80%, 640px); display: block; background: var(--sage); border-radius: 14px; padding: 7px 14px; }
 	.message.waiting { opacity: 0.65; }
 	.trace { margin-left: 42px; color: var(--muted); font-size: 12.5px; display: flex; align-items: center; gap: 8px; }
@@ -259,8 +264,16 @@
 	function rich(text) {
 		return text.split(/(```[\s\S]*?(?:```|$))/).flatMap((part) => {
 			if (part.startsWith("```")) return [el("pre", { textContent: part.replace(/^```[^\n]*\n?|\n?```$/g, "") })];
-			return part.split(/\n{2,}/).filter((each) => each.trim()).map((paragraph) => el("p", {}, ...paragraph.trim().replace(/^#+ (.*)$/gm, "**$1**").replace(/^[*-] /gm, "• ").split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/).map((bit) => (/^`.+`$/.test(bit) ? el("code", { textContent: bit.slice(1, -1) }) : /^\*\*.+\*\*$/.test(bit) ? el("strong", { textContent: bit.slice(2, -2) }) : bit))));
+			return part.split(/\n{2,}|\n(?=\|.*\|\s*\n\|[\s:|-]+\|)|(?<=\|\s*)\n(?=[^|\n])/).filter((each) => each.trim()).map((paragraph) => (/^\|.*\|\s*\n\|[\s:|-]+\|/.test(paragraph.trim()) ? table(paragraph.trim()) : el("p", {}, ...inline(paragraph.trim().replace(/^#+ (.*)$/gm, "**$1**").replace(/^[*-] /gm, "• ")))));
 		});
+	}
+	function inline(text) {
+		return text.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/).map((bit) => (/^`.+`$/.test(bit) ? el("code", { textContent: bit.slice(1, -1) }) : /^\*\*.+\*\*$/.test(bit) ? el("strong", { textContent: bit.slice(2, -2) }) : bit)).filter(Boolean);
+	}
+	function table(text) {
+		const cells = (line) => line.trim().replace(/^\||\|$/g, "").split("|").map((cell) => inline(cell.trim()));
+		const [head, , ...rows] = text.split("\n");
+		return el("div", { className: "table" }, el("table", {}, el("thead", {}, el("tr", {}, ...cells(head).map((cell) => el("th", {}, ...cell)))), el("tbody", {}, ...rows.map((row) => el("tr", {}, ...cells(row).map((cell) => el("td", {}, ...cell)))))));
 	}
 	const answer = (nodes, first) => el("div", { className: `message${first ? "" : " more"}` }, ...(first ? [el("span", { className: "face" }), el("span", { className: "by", textContent: "Harbor" })] : []), el("div", { className: "body" }, ...nodes));
 	/** `first`: the assistant's first since someone else spoke, which says who it is. */
@@ -300,7 +313,7 @@
 		for (const node of old.values()) node.remove();
 	}
 
-	const EXAMPLES = ["research tides, tariffs, tugboats", "ask Which harbor?", "publish Hello everyone", "write 400"];
+	const EXAMPLES = ["Research Rotterdam, Singapore", "Ask me which harbor I like most", "Publish Hello everyone", "Write 400 words about harbors"];
 	const FAILURES = { aborted: "Stopped.", model_error: "The model failed. Send your message again to retry.", turn_limit: "Stopped after the most steps one answer may take." };
 
 	/** Whether the end is in view: then it stays so, whatever is added and however the window changes. */
