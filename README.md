@@ -160,9 +160,21 @@ transcript line of a failed model request ends in `[failed: <the provider's mess
 - **Old calls:** finished action calls stay in `pw_calls`; nothing removes them yet.
 - Real model calls, auth, load, schema migrations, upgrades under running sessions.
 
-## Moving a Pi Durable SQLite store in
+## The store
 
-`importSqlite(pool, sessionId, file)` from `pi-world/import-sqlite` copies a store made with `openNodeSqliteStorage`
-into an empty session's journal, in one transaction, without writing the file. `verifyImport(pool, sessionId, file)`
-then reads both through Pi Durable's storages and lists every difference; an empty list means the session holds what
-the file holds.
+`PgStorage` (`pi-world/pg-storage`) is a Pi Durable `Storage` in Postgres tables: conversations, entries, tasks,
+submissions, documents and document revisions as rows under their session id, read with queries. Nothing is held in
+memory, a commit is one transaction, and it passes Pi Durable's storage conformance suite. Open it under a claim
+(`claimSession`) and a commit is refused with `StorageFenced` once another process took the session.
+`storage.transact` puts an app's own writes and a Session commit in one transaction.
+
+`PgJournalStorage` is the older store, a journal replayed into memory when a session opens. `SessionHost` still uses
+it; `importJournal` moves a session from it into the tables.
+
+## Moving a store in
+
+`importSqlite(pool, sessionId, file)` from `pi-world/import-sqlite` copies a store made with Pi Durable's
+`openNodeSqliteStorage` into an empty session, row for row, in one transaction, without writing the file.
+`importJournal(pool, sessionId)` moves a session kept as a journal into the tables. `verifyImport` and
+`verifyJournalImport` then read both sides through Pi Durable's storages and list every difference; an empty list
+means nothing was lost.

@@ -6,7 +6,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { importSqlite, verifyImport } from "../src/import-sqlite.ts";
+import { importJournal, importSqlite, verifyImport, verifyJournalImport } from "../src/import-sqlite.ts";
+import { PgStorage } from "../src/pg-storage.ts";
 import { PgJournalStorage } from "../src/storage.ts";
 import { closeTestPool, newSessionId, testPool } from "./helpers.ts";
 
@@ -43,9 +44,9 @@ describe("importSqlite", () => {
 			const imported = await importSqlite(pool, sessionId, file);
 			expect(imported.conversations).toBe(2);
 			expect(await verifyImport(pool, sessionId, file)).toEqual([]);
-			await expect(importSqlite(pool, sessionId, file)).rejects.toThrow(/already has a journal/);
+			await expect(importSqlite(pool, sessionId, file)).rejects.toThrow(/already holds commits/);
 
-			const after = await Harness.open(await PgJournalStorage.open(pool, sessionId), options(), context);
+			const after = await Harness.open(await PgStorage.open(pool, sessionId), options(), context);
 			const again = await after.root(context);
 			expect(again.id).toBe(root.id);
 			await again.commit(async (tx) => {
@@ -56,6 +57,24 @@ describe("importSqlite", () => {
 			const page = await again.entries({ order: "ascending" }, 100, undefined, context);
 			expect(page.items.filter((entry) => entry.kind === "test.note").map((entry) => (entry.data as { text: string }).text)).toEqual(["one", "two", "three", "four"]);
 			await after.close(context);
+
+			// The same store kept as a journal moves into the tables with nothing lost.
+			const journalId = newSessionId();
+			const journal = await Harness.open(await PgJournalStorage.open(pool, journalId), options(), context);
+			const journalRoot = await journal.root(context);
+			for (const text of ["a", "b", "c"]) {
+				await journalRoot.commit(async (tx) => {
+					await tx.appendEntry(journalRoot.id, { kind: "test.note", data: { text } });
+					(await tx.doc(Latest, journalRoot.id)).lines.push(text);
+					(await tx.doc(Rewindable, journalRoot.id)).lines.push(text);
+				}, context);
+			}
+			const tip = (await journalRoot.entries({ order: "descending" }, 1, undefined, context)).items[0]!;
+			await journalRoot.fork(tip.id, { ownership: { kind: "ownerless" } }, context);
+			await journal.close(context);
+			await importJournal(pool, journalId);
+			expect(await verifyJournalImport(pool, journalId)).toEqual([]);
+			await expect(importJournal(pool, journalId)).rejects.toThrow(/already holds commits/);
 		} finally {
 			await rm(directory, { recursive: true, force: true });
 		}

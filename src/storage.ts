@@ -4,6 +4,7 @@ import type { CommitResult, Seq, Storage, StorageWrite } from "@earendil-works/p
 import { randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import { BLOBS_SCHEMA } from "./blobs.ts";
+import { TABLES_SCHEMA } from "./tables-schema.ts";
 
 /**
  * Another process committed to this session after this one opened it. Nothing of the refused commit is stored, and the
@@ -70,7 +71,7 @@ export async function migrate(pool: Pool): Promise<void> {
 	try {
 		await client.query("BEGIN");
 		await client.query("SELECT pg_advisory_xact_lock(7274001)");
-		await client.query(SCHEMA + BLOBS_SCHEMA);
+		await client.query(SCHEMA + BLOBS_SCHEMA + TABLES_SCHEMA);
 		await client.query("COMMIT");
 	} catch (error) {
 		await client.query("ROLLBACK").catch(() => {});
