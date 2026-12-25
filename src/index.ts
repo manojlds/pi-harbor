@@ -27,3 +27,4 @@ export {
 export { nextAfter } from "./schedules.ts";
 export type { AgentUsage, SessionUsage, Spend, TokenCounts } from "./usage.ts";
 export type { Spending, SpendingLimit } from "./spending.ts";
+export type { RunLimits } from "./tasks.ts";

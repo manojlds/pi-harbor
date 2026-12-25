@@ -305,6 +305,7 @@ process.once("SIGTERM", () => void harbor.stop({ drainMs: 600_000 }).then(() => 
   wrote it, and keeps that agent's turn open until it ends.
 - With `background: "always"` the chat's turn ends as soon as the work is handed over. No chat server holds anything for
   it, the user can go on chatting, and the answer arrives as a message.
+- To keep one user from taking every place, see [How many at once](#how-many-at-once).
 - `maxSessions` is how many sessions a server works on at once. The rest wait, the oldest first. A session that waits for
   its agents or for people gives its place up when others need it.
 - `stop({ drainMs })` takes no more sessions, holds new model requests and tool calls back, lets those under way end, and
@@ -312,6 +313,26 @@ process.once("SIGTERM", () => void harbor.stop({ drainMs: 600_000 }).then(() => 
 - `harbor.sessions.load()` says per agent how many sessions wait, for how long, and how many run: what to scale by.
 - A session cut off by crashes five times in the same step fails (Pi Durable's `restartLimit`); a drained stop does not count.
 - `scripts/soak.ts` tries it: long agents while task servers are redeployed and killed and chats are timed.
+
+## How many at once
+
+```ts
+createHarbor({ connectionString, name, atOnce: {
+	perUser: 5,   // or (user) => number, undefined for none
+	total: 100,
+} });
+```
+
+- It is for agents at work on tasks: what `delegateTool`, `workflows`, `tasks.start()` and MCP clients start. More wait their
+  turn (`queued` on the task, "waiting to start" in a chat). Chats are always answered.
+- An agent that waits for agents it started, or for people, does not count. Otherwise agents that wait could take every
+  place, and those they wait for would never start. When it goes on it counts again, so there can be a few more for a while.
+- Under `total` users take turns: whoever has the fewest at work is next. Of one user's, what helps work already begun goes first.
+- **Users** are as for [spending limits](#spending-limits). Tasks for nobody count only towards `total`.
+- Every server may start what waits, by its own `atOnce`, so give all servers the same, also those that only serve chats. One
+  without it starts everything.
+- `maxSessions` protects one server; this shares all of them. `sessions.load()` leaves out what waits here: more servers
+  would not start it.
 
 ## Chats over HTTP
 

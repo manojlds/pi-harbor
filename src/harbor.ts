@@ -8,7 +8,7 @@ import { removeSchedule, type Schedule, setSchedule } from "./schedules.ts";
 import { Notifier } from "./notify.ts";
 import type { Sandboxes } from "./sandbox.ts";
 import { deleteSessionTree, migrate, prune } from "./storage.ts";
-import { getTasks, listTasks, newTaskId, settleTask, startTask, type TaskInfo, type TaskOutcome, type TaskQuery, type TaskSpec } from "./tasks.ts";
+import { checkRunLimits, getTasks, limitsRuns, listTasks, newTaskId, type RunLimits, settleTask, startTask, type TaskInfo, type TaskOutcome, type TaskQuery, type TaskSpec } from "./tasks.ts";
 import type { TranscriptLine } from "./transcript.ts";
 import { type SessionUsage, usageOf } from "./usage.ts";
 import { checkSpending, type Spending, spentIn } from "./spending.ts";
@@ -49,6 +49,8 @@ export interface HarborOptions {
 	/** Where immutable files go. Default: the harbor's own Postgres. */
 	readonly blobs?: Blobs;
 	readonly log?: (event: string, fields: Record<string, unknown>) => void;
+	/** How many agents work at once on tasks, per user and in all; chats themselves are always answered. Give all servers the same. For how much one server takes on, see `maxSessions`. */
+	readonly atOnce?: RunLimits;
 	/** What users, and all together, may spend. Holds for the agents this server runs: give all servers the same. For one session, see an agent's `maxCost`. */
 	readonly spending?: Spending;
 }
@@ -159,6 +161,7 @@ export class Harbor {
 
 	constructor(options: HarborOptions) {
 		if (options.spending !== undefined) checkSpending(options.spending);
+		if (options.atOnce !== undefined) checkRunLimits(options.atOnce);
 		this.#options = options;
 		this.owner = `${options.name}:${randomUUID().slice(0, 8)}`;
 		this.pool = new pg.Pool({ connectionString: options.connectionString, max: options.maxConnections ?? 10 });
@@ -213,6 +216,7 @@ export class Harbor {
 			idleMs: this.#options.idleMs,
 			maxSessions: this.#options.maxSessions,
 			spending: this.#options.spending,
+			atOnce: this.#options.atOnce,
 			log: this.#options.log,
 		});
 		this.#host.start();
@@ -277,7 +281,7 @@ export class Harbor {
 		},
 		/**
 		 * How much work waits and runs, by agent: what to add or remove servers by. Agents without any are left out, and
-		 * so are tasks held back by their group's limit.
+		 * so are tasks that wait for their turn under a limit: more servers would not start them.
 		 */
 		load: async (): Promise<AgentLoad[]> => {
 			const found = await this.pool.query<{ agent: string; waiting: number; longest: number; running: number }>(
@@ -334,7 +338,7 @@ export class Harbor {
 			options: { id?: string; on?: Sql; /** Whose it is, and anything to keep with it: `get` and `list` give them back. */ owner?: string; meta?: JsonValue } = {},
 		): Promise<string> => {
 			const id = options.id ?? newTaskId();
-			await startTask(options.on ?? this.pool, task, { id, owner: options.owner, meta: options.meta });
+			await startTask(options.on ?? this.pool, task, { id, owner: options.owner, meta: options.meta, limited: limitsRuns(this.#options.atOnce) });
 			if (options.on === undefined) this.#host?.kick();
 			return id;
 		},

@@ -9,7 +9,7 @@ import { Gate } from "./gate.ts";
 import { deliverDue } from "./schedules.ts";
 import { type Also, type Committer as Commits, commitWith, PgStorage } from "./pg-storage.ts";
 import { EFFECT_KIND } from "./storage.ts";
-import { type HeldTasks, heldTasks, settleTask, startHeld, TaskSettled } from "./tasks.ts";
+import { type HeldTasks, heldTasks, limitsRuns, type RunLimits, settleTask, startHeld, TaskSettled } from "./tasks.ts";
 import { textOf } from "./transcript.ts";
 import { ModelSizes } from "./usage.ts";
 import { checkMaxCost, limitModels, noteSpender, overLimit, reasonOf, type Spending } from "./spending.ts";
@@ -173,6 +173,7 @@ export interface HostOptions {
 	readonly claimBatch?: number;
 	readonly log?: (event: string, fields: Record<string, unknown>) => void;
 	readonly spending?: Spending;
+	readonly atOnce?: RunLimits;
 }
 
 type Held = {
@@ -324,7 +325,7 @@ export class SessionHost {
 		await this.#queueCalls();
 		if (this.#draining) return;
 		await this.#evictIdle();
-		if ((await startHeld(this.#options.pool)) > 0) this.kick();
+		if ((await startHeld(this.#options.pool, this.#options.atOnce, (error) => this.#log("run_limit_failed", { error: String(error) }))) > 0) this.kick();
 		if ((await deliverDue(this.#options.pool)) > 0) this.kick();
 	}
 
@@ -383,7 +384,7 @@ export class SessionHost {
 			});
 			const session: HeldSession = {
 				id: sessionId,
-				tasks: heldTasks(this.#options.pool, sessionId),
+				tasks: heldTasks(this.#options.pool, sessionId, limitsRuns(this.#options.atOnce)),
 				transact: (through, effect) =>
 					storage.transact(effect.key, effect.run, (id) =>
 						through.commit(async (tx) => {

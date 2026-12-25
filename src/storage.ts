@@ -135,6 +135,9 @@ const MIGRATIONS: readonly string[] = [
 	 CREATE INDEX IF NOT EXISTS ph_spend_user ON ph_spend (user_id, day);
 	 CREATE INDEX IF NOT EXISTS ph_spend_day ON ph_spend (day);
 	 ALTER TABLE ph_sessions ADD COLUMN IF NOT EXISTS max_cost double precision, ADD COLUMN IF NOT EXISTS user_id text;`,
+	// Whom a task is for: its owner, or the user of the session that started it.
+	`ALTER TABLE ph_work ADD COLUMN IF NOT EXISTS user_id text;
+	 CREATE INDEX IF NOT EXISTS ph_work_busy ON ph_work (user_id) WHERE status = 'working' AND agent IS NOT NULL;`,
 ];
 
 /** The schema version this code reads and writes: the number of steps in its history. */
