@@ -33,6 +33,7 @@
 	"exports": {
 		".": "./src/index.ts",
 		"./storage": "./src/storage.ts",
+		"./import-sqlite": "./src/import-sqlite.ts",
 		"./durable": "./src/re/durable.ts",
 		"./durable/tools": "./src/re/tools.ts",
 		"./ai/models": "./src/re/models.ts",

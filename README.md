@@ -159,3 +159,10 @@ transcript line of a failed model request ends in `[failed: <the provider's mess
 - **Cron expressions** are parsed by `cron-parser`; only `everyMs` is tested.
 - **Old calls:** finished action calls stay in `pw_calls`; nothing removes them yet.
 - Real model calls, auth, load, schema migrations, upgrades under running sessions.
+
+## Moving a Pi Durable SQLite store in
+
+`importSqlite(pool, sessionId, file)` from `pi-world/import-sqlite` copies a store made with `openNodeSqliteStorage`
+into an empty session's journal, in one transaction, without writing the file. `verifyImport(pool, sessionId, file)`
+then reads both through Pi Durable's storages and lists every difference; an empty list means the session holds what
+the file holds.
