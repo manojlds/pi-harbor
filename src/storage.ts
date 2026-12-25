@@ -126,38 +126,6 @@ const MIGRATIONS: readonly string[] = [
 	 );`,
 ];
 
-/** The tables of pi-harbor up to 0.6, which were named after what it was called before: pi-world. */
-const PW_TABLES = ["journal", "sessions", "calls", "effects", "schedules", "blobs", "meta", "record_ids", "conversations", "entries", "tasks", "submissions", "documents", "revisions", "work", "chats", "schema"];
-/** Where the names pi-harbor gives things are inside stored JSON. */
-const PW_JSON = [["entries", "record"], ["tasks", "record"], ["submissions", "record"], ["documents", "record"], ["revisions", "content"], ["calls", "input"], ["calls", "result"]] as const;
-
-/**
- * Give a database made by pi-harbor up to 0.6 the names it has since: `ph_` for `pw_`, and `ph.` for `pw.` in what is
- * stored, so that work under way goes on. What is left of the old names is a `pw_schema` that the old code refuses:
- * otherwise an old server would make itself new, empty tables beside these.
- */
-async function renameFromPw(client: PoolClient): Promise<void> {
-	const found = await client.query<{ old: boolean }>("SELECT to_regclass('pw_sessions') IS NOT NULL AND to_regclass('ph_sessions') IS NULL AS old");
-	if (found.rows[0]?.old !== true) return;
-	for (const table of PW_TABLES) await client.query(`ALTER TABLE IF EXISTS pw_${table} RENAME TO ph_${table}`);
-	const indexes = await client.query<{ name: string }>(
-		`SELECT c.relname AS name FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname LIKE 'pw\\_%' AND i.indrelid IN (SELECT to_regclass(name) FROM unnest($1::text[]) name)`,
-		[PW_TABLES.map((table) => `ph_${table}`)],
-	);
-	for (const { name } of indexes.rows) await client.query(`ALTER INDEX "${name}" RENAME TO "ph_${name.slice(3)}"`);
-	await client.query("ALTER SEQUENCE IF EXISTS pw_calls_id_seq RENAME TO ph_calls_id_seq");
-	await client.query("UPDATE ph_calls SET kind = 'ph.' || substr(kind, 4) WHERE kind LIKE 'pw.%'");
-	await client.query("DO $$ BEGIN IF to_regclass('ph_documents') IS NOT NULL THEN UPDATE ph_documents SET kind = 'ph.' || substr(kind, 4) WHERE kind LIKE 'pw.%'; END IF; END $$");
-	// The start of a JSON string: a quote inside a text is escaped, so nothing anyone wrote is touched.
-	for (const [table, column] of PW_JSON) {
-		const there = await client.query<{ there: boolean }>("SELECT to_regclass($1) IS NOT NULL AS there", [`ph_${table}`]);
-		if (there.rows[0]?.there) await client.query(`UPDATE ph_${table} SET ${column} = regexp_replace(${column}, '(?<!\\\\)"pw([.](effect|input|ask|abort|signal|task|task-settled|script|attached|until)|-approvals)', '"ph\\1', 'g') WHERE ${column} ~ '"pw[.-]'`);
-	}
-	await client.query("CREATE TABLE pw_schema (singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton), version integer NOT NULL)");
-	await client.query("INSERT INTO pw_schema (version) VALUES (1000000)");
-	await client.query("COMMENT ON TABLE pw_schema IS 'Left so that pi-harbor 0.6 and older refuse this database, whose tables are now ph_*. Drop it once no such server is left.'");
-}
-
 /** The schema version this code reads and writes: the number of steps in its history. */
 export const SCHEMA_VERSION = MIGRATIONS.length;
 
@@ -171,7 +139,6 @@ export async function migrate(pool: Pool): Promise<void> {
 	try {
 		await client.query("BEGIN");
 		await client.query("SELECT pg_advisory_xact_lock(7274001)");
-		await renameFromPw(client);
 		await client.query("CREATE TABLE IF NOT EXISTS ph_schema (singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton), version integer NOT NULL)");
 		await client.query("INSERT INTO ph_schema (version) VALUES (0) ON CONFLICT DO NOTHING");
 		const stored = await client.query<{ version: number }>("SELECT version FROM ph_schema");

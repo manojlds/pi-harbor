@@ -37,6 +37,16 @@ const server = createServer(async (request, response) => {
 	// The browser client, which an app would bundle.
 	const module = /^\/client\/(chat-client|chat-state)\.[jt]s$/.exec(path)?.[1];
 	if (module !== undefined) return send("text/javascript", stripTypeScriptTypes(await readFile(new URL(`../src/${module}.ts`, import.meta.url), "utf8")));
+	const font = /^\/fonts\/(dm-sans|manrope)\.woff2$/.exec(path)?.[1];
+	if (font !== undefined) {
+		const file = await readFile(new URL(`../node_modules/@fontsource-variable/${font}/files/${font}-latin-wght-normal.woff2`, import.meta.url));
+		return response.writeHead(200, { "content-type": "font/woff2", "cache-control": "max-age=86400" }).end(file);
+	}
+	if (path === "/me") return send("application/json", JSON.stringify({ name: userOf(request.headers.cookie ?? null)?.id }));
+	if (path === "/sign-out" && request.method === "POST") {
+		response.setHeader("set-cookie", "user=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
+		return send("application/json", "{}");
+	}
 	if (path === "/sign-in" && request.method === "POST") {
 		let text = "";
 		for await (const chunk of request) text += chunk;

@@ -8,8 +8,8 @@ It has chats over HTTP with your own sign-in, agents that hand work to other age
 and approvals that wait for days, and agents served over MCP.
 
 **Status:** young, before 1.0. The tests kill servers, cut database connections and redeploy under load, but it has not
-yet had long use in production, and a minor version may change the API. A newer version upgrades the database by itself,
-and older ones then refuse to open it: upgrade all servers together, and back up first.
+yet had long use in production, and until 1.0 any
+version may change the API and the tables, without a way to bring old data along.
 
 ```ts
 import { createHarbor } from "pi-harbor";
