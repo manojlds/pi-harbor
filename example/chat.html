@@ -4,92 +4,339 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>pi-harbor chat</title>
 <style>
-	:root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
-	body { margin: 0 auto; max-width: 46rem; padding: 1rem; }
-	header, form, .row { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }
-	header h1 { font-size: 1.1rem; margin: 0; flex: 1; }
-	button, input, select { font: inherit; padding: 0.4rem 0.7rem; }
-	#say { flex: 1; min-width: 12rem; }
-	.message { margin: 0.8rem 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-	.message b { display: block; font-size: 0.8rem; opacity: 0.7; }
-	.task { border: 1px solid #8886; border-radius: 0.4rem; padding: 0.5rem 0.7rem; margin: 0.4rem 0; }
+	:root {
+		color-scheme: light dark;
+		--page: light-dark(#f6f6f5, #111111); --surface: light-dark(#ffffff, #191919); --raised: light-dark(#f0f0ee, #252525);
+		--line: light-dark(#e3e3e0, #303030); --ink: light-dark(#191919, #efefef); --soft: light-dark(#666666, #9c9c9c);
+		--accent: light-dark(#257de0, #338ced); --track: light-dark(#d9e6f7, #203349); --alert: #dc3c3d; --good: light-dark(#1f7a3d, #4cb36e);
+		font: 15px/1.55 system-ui, sans-serif; color: var(--ink); background: var(--page);
+	}
+	* { box-sizing: border-box; }
 	[hidden] { display: none !important; }
+	body { margin: 0; height: 100dvh; }
+	button, input, textarea { font: inherit; color: inherit; }
+	button { cursor: pointer; border: 1px solid var(--line); background: var(--surface); border-radius: 8px; padding: 6px 12px; }
+	button:hover { background: var(--raised); }
+	button.main { background: var(--ink); color: var(--surface); border-color: var(--ink); }
+	button.main:hover { opacity: 0.85; }
+	button.plain { border-color: transparent; background: none; }
+	:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+	h1, h2, p { margin: 0; }
+	.soft { color: var(--soft); font-size: 13px; }
+	.num { font-variant-numeric: tabular-nums; }
+
+	#signin { height: 100%; display: grid; place-content: center; padding: 20px; }
+	#signin form { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 28px; width: min(360px, 90vw); display: grid; gap: 14px; }
+	#signin h1 { font-size: 20px; }
+	#signin input, .ask input { border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; background: var(--page); min-width: 0; }
+
+	#app { height: 100%; display: grid; grid-template-columns: 240px minmax(0, 1fr); }
+	#app.usage { grid-template-columns: 240px minmax(0, 1fr) 340px; }
+	#side { border-right: 1px solid var(--line); padding: 14px 10px; display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+	#side h1 { font-size: 15px; padding: 2px 10px; }
+	#chats { overflow-y: auto; display: grid; gap: 2px; align-content: start; }
+	#chats button { text-align: left; border: 0; background: none; padding: 7px 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+	#chats button:hover { background: var(--raised); }
+	#chats [aria-current="true"] { background: var(--raised); font-weight: 550; }
+
+	#middle { background: var(--surface); display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+	#top { display: none; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--line); justify-content: space-between; }
+	#scroll { flex: 1; overflow-y: auto; }
+	#messages, #composer { width: 100%; max-width: 760px; margin: 0 auto; padding: 0 24px; }
+	#messages { padding-block: 28px 12px; display: flex; flex-direction: column; gap: 18px; }
+	.message { overflow-wrap: anywhere; }
+	.message p { white-space: pre-wrap; }
+	.message p + p, .message p + pre, .message pre + p { margin-top: 10px; }
+	.message pre, .message code { font: 13px/1.5 ui-monospace, monospace; background: var(--raised); border-radius: 6px; }
+	.message code { padding: 2px 5px; }
+	.message pre { margin: 0; padding: 12px; overflow-x: auto; }
+	.message.user { align-self: flex-end; max-width: 80%; background: var(--raised); border-radius: 16px; padding: 9px 15px; }
+	.message.waiting { opacity: 0.6; }
+	.message .soft { margin-top: 4px; }
+	.report { border: 1px solid var(--line); border-radius: 10px; padding: 9px 14px; }
+	.report summary { cursor: pointer; }
+	.report div { margin-top: 8px; }
+	.working { display: flex; gap: 9px; align-items: center; color: var(--soft); }
+	.working i, .dot.working i { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: beat 1.2s ease-in-out infinite; }
+	@keyframes beat { 50% { opacity: 0.25; } }
+	@media (prefers-reduced-motion: reduce) { .working i { animation: none; } }
+	#empty { margin: 12vh auto 0; text-align: center; display: grid; gap: 14px; justify-items: center; }
+	#empty h2 { font-size: 24px; font-weight: 600; }
+	#empty div { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+
+	#composer { padding-block: 8px 18px; display: grid; gap: 8px; }
+	.ask { border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; display: grid; gap: 10px; }
+	.ask form, .ask .row { display: flex; gap: 8px; }
+	.ask input { flex: 1; }
+	.ask p { overflow-wrap: anywhere; }
+	#send { border: 1px solid var(--line); border-radius: 16px; padding: 10px 10px 8px 16px; background: var(--surface); box-shadow: 0 2px 10px #0000000d; }
+	#send:focus-within { border-color: var(--accent); }
+	#say { width: 100%; border: 0; outline: 0; resize: none; background: none; field-sizing: content; min-height: 26px; max-height: 200px; padding: 0; display: block; }
+	#bar { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 6px; }
+	#meter { display: flex; align-items: center; gap: 7px; padding: 4px 10px; font-size: 13px; margin-right: auto; margin-left: -10px; }
+
+	.ring { flex: none; transform: rotate(-90deg); }
+	.ring circle { fill: none; stroke-width: 4; stroke: var(--track); }
+	.ring .value { stroke: var(--accent); transition: stroke-dasharray 0.4s; }
+	.ring.high .value { stroke: var(--alert); }
+	.ring.unknown circle { stroke: var(--line); }
+
+	#usage { border-left: 1px solid var(--line); overflow-y: auto; padding: 16px; display: grid; gap: 18px; align-content: start; }
+	#usage header { display: flex; justify-content: space-between; align-items: center; }
+	#usage h2 { font-size: 15px; }
+	#total strong { font-size: 32px; font-weight: 600; line-height: 1.15; display: block; }
+	#tokens { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; margin: 0; font-size: 13px; }
+	#tokens dt { color: var(--soft); }
+	#tokens dd { margin: 0; text-align: right; }
+	#agents { display: grid; gap: 14px; list-style: none; margin: 10px 0 0; padding: 0; }
+	#agents li { display: grid; grid-template-columns: 30px minmax(0, 1fr) auto; gap: 2px 10px; align-items: center; }
+	#agents .ring { grid-row: span 2; }
+	#agents .name { font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+	#agents .detail { grid-column: 2 / -1; font-size: 12.5px; color: var(--soft); }
+	.dot { white-space: nowrap; }
+	.dot.working { display: inline; color: inherit; }
+	.dot.working i { display: inline-block; width: 7px; height: 7px; margin-right: 4px; }
+
+	@media (max-width: 1080px) {
+		#app.usage { grid-template-columns: 240px minmax(0, 1fr); }
+		#usage { position: fixed; inset: 0 0 0 auto; width: min(360px, 100vw); background: var(--page); box-shadow: 0 0 40px #0003; z-index: 2; }
+	}
+	@media (max-width: 720px) {
+		#app, #app.usage { grid-template-columns: minmax(0, 1fr); }
+		#side { display: none; }
+		#app.chats #side { display: flex; position: fixed; inset: 0 auto 0 0; width: min(300px, 85vw); background: var(--page); box-shadow: 0 0 40px #0003; z-index: 2; }
+		#top { display: flex; }
+		#messages, #composer { padding-inline: 14px; }
+	}
 </style>
-<header>
-	<h1>pi-harbor chat</h1>
-	<select id="chats" aria-label="Your chats"></select>
-	<button id="new">New chat</button>
-</header>
-<form id="signin" hidden><input id="name" aria-label="Your name" placeholder="Your name" required /><button>Sign in</button></form>
-<main id="chat">
-	<div id="messages" aria-live="polite"></div>
-	<div id="tasks"></div>
-	<form id="send"><input id="say" aria-label="Message" placeholder="Try: background worker, danger, question, say 80" autocomplete="off" /><button>Send</button><button type="button" id="stop" hidden>Stop</button></form>
-</main>
+
+<div id="signin" hidden>
+	<form><h1>pi-harbor chat</h1><p class="soft">Any name will do: this is an example on your machine.</p><input id="name" aria-label="Your name" placeholder="Your name" required autocomplete="username" /><button class="main">Sign in</button></form>
+</div>
+<div id="app" hidden>
+	<nav id="side" aria-label="Your chats"><h1>pi-harbor chat</h1><button id="new">New chat</button><div id="chats"></div></nav>
+	<main id="middle">
+		<div id="top"><button id="menu">Chats</button><button id="new-top">New chat</button></div>
+		<div id="scroll"><div id="messages" aria-live="polite"></div></div>
+		<div id="composer">
+			<div id="asks"></div>
+			<form id="send">
+				<textarea id="say" rows="1" aria-label="Message" placeholder="Message"></textarea>
+				<div id="bar"><button type="button" class="plain" id="meter" aria-controls="usage" hidden></button><button type="button" id="stop" hidden>Stop</button><button class="main">Send</button></div>
+			</form>
+		</div>
+	</main>
+	<aside id="usage" aria-label="Context and cost" hidden>
+		<header><h2>Context and cost</h2><button class="plain" id="close" aria-label="Close context and cost">Close</button></header>
+		<div id="total"></div>
+		<dl id="tokens" class="num"></dl>
+		<section><h2>Agents</h2><ul id="agents"></ul><p class="soft" id="more"></p></section>
+	</aside>
+</div>
+
 <script type="module">
 	import { createChatClient } from "/client/chat-client.js";
 	const client = createChatClient({ url: "/chats" });
 	const $ = (id) => document.getElementById(id);
-	const el = (tag, text, props = {}) => Object.assign(document.createElement(tag), { textContent: text, ...props });
+	const el = (tag, props = {}, ...children) => {
+		const node = Object.assign(document.createElement(tag), props);
+		node.append(...children);
+		return node;
+	};
 	let id;
+	let state;
 	let unfollow = () => {};
 
-	const line = (who, text) => {
-		const box = el("div", "", { className: "message" });
-		box.append(el("b", who), text);
-		return box;
+	const dollars = (cost) => (cost === 0 ? "$0" : cost < 0.0001 ? "<$0.0001" : `$${cost.toFixed(cost < 1 ? 4 : 2)}`);
+	const short = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+	const count = (n) => n.toLocaleString("en");
+	const named = (tools) => [...Map.groupBy(tools, (tool) => tool)].map(([tool, all]) => (all.length > 1 ? `${tool} ×${all.length}` : tool)).join(", ");
+	const fullness = (context) => (context?.window ? (100 * context.tokens) / context.window : undefined);
+	const percent = (context) => { const full = fullness(context); return full === undefined ? undefined : full > 0 && full < 1 ? "<1%" : `${Math.round(full)}%`; };
+
+	function ring(context, size) {
+		const full = fullness(context);
+		const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+		svg.setAttribute("viewBox", "0 0 32 32");
+		svg.setAttribute("width", size);
+		svg.setAttribute("height", size);
+		svg.setAttribute("aria-hidden", "true");
+		svg.setAttribute("class", `ring${full === undefined ? " unknown" : full >= 90 ? " high" : ""}`);
+		for (const kind of full ? ["", "value"] : [""]) {
+			const circle = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+			for (const [name, value] of Object.entries({ cx: 16, cy: 16, r: 13, class: kind })) circle.setAttribute(name, value);
+			if (kind) {
+				circle.setAttribute("pathLength", 100);
+				circle.setAttribute("stroke-dasharray", `${Math.min(100, Math.max(1, full))} 100`);
+			}
+			svg.append(circle);
+		}
+		return svg;
+	}
+
+	/** The little of Markdown that answers use most. Made of nodes, never of HTML the model wrote. */
+	function rich(text) {
+		return text.split(/(```[\s\S]*?(?:```|$))/).flatMap((part) => {
+			if (part.startsWith("```")) return [el("pre", { textContent: part.replace(/^```[^\n]*\n?|\n?```$/g, "") })];
+			return part.split(/\n{2,}/).filter((each) => each.trim()).map((paragraph) => el("p", {}, ...paragraph.trim().replace(/^#+ (.*)$/gm, "**$1**").replace(/^[*-] /gm, "• ").split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/).map((bit) => (/^`.+`$/.test(bit) ? el("code", { textContent: bit.slice(1, -1) }) : /^\*\*.+\*\*$/.test(bit) ? el("strong", { textContent: bit.slice(2, -2) }) : bit))));
+		});
+	}
+	function messageNode(message) {
+		if (message.role === "user") return el("div", { className: "message user" }, el("p", { textContent: message.text }));
+		if (message.role === "task") {
+			const [first, ...rest] = message.text.split("\n\n");
+			return el("details", { className: "message report" }, el("summary", { textContent: first.replace(/^Background task "(.*)" (.*?):?$/s, "$1 $2") }), el("div", {}, ...rich(rest.join("\n\n"))));
+		}
+		const cut = { stopped: "Stopped", failed: "Cut short: the model failed" }[message.incomplete];
+		return el("div", { className: "message" }, ...rich(message.text), ...(message.tools?.length ? [el("p", { className: "soft", textContent: `Used ${named(message.tools)}` })] : []), ...(cut ? [el("p", { className: "soft", textContent: cut })] : []));
+	}
+
+	/** Show `items` in `box`, making again only those that changed: what is open, selected or half typed stays. */
+	function list(box, items) {
+		const old = new Map([...box.children].map((node) => [node.key, node]));
+		let at = box.firstChild;
+		for (const [key, data, make] of items) {
+			const version = JSON.stringify(data);
+			let node = old.get(key);
+			if (node?.version !== version) {
+				const fresh = Object.assign(make(), { key, version });
+				if (node?.open) fresh.open = true;
+				if (node) { if (at === node) at = node.nextSibling; node.remove(); }
+				node = fresh;
+			}
+			old.delete(key);
+			if (node === at) at = at.nextSibling;
+			else box.insertBefore(node, at);
+		}
+		for (const node of old.values()) node.remove();
+	}
+
+	const EXAMPLES = ["research tides, tariffs, tugboats", "ask Which harbor?", "publish Hello everyone", "write 400"];
+	const FAILURES = { aborted: "Stopped.", model_error: "The model failed. Send your message again to retry.", turn_limit: "Stopped after the most steps one answer may take." };
+	const empty = () => el("div", { id: "empty" }, el("h2", { textContent: "What should the agents do?" }), el("div", {}, ...EXAMPLES.map((text) => el("button", { textContent: text, onclick: () => say(text) }))));
+
+	/** Whether the end is in view: then it stays so, whatever is added and however the window changes. */
+	let near = true;
+	$("scroll").onscroll = () => { near = $("scroll").scrollHeight - $("scroll").scrollTop - $("scroll").clientHeight < 80; };
+	const toEnd = () => { if (near) $("scroll").scrollTop = $("scroll").scrollHeight; };
+	new ResizeObserver(toEnd).observe($("scroll"));
+
+	function render() {
+		const { messages = [], queued = [], writing = "", running = [], busy = false, failure, tasks = [], usage } = state ?? {};
+		const asks = tasks.filter((task) => task.status === "working" && task.ask);
+		list($("messages"), [
+			...(state === undefined && id === undefined ? [["empty", 0, empty]] : []),
+			...messages.map((message) => [message.id, message, () => messageNode(message)]),
+			...(writing ? [["writing", writing, () => el("div", { className: "message" }, ...rich(writing))]] : []),
+			...(busy && !writing && asks.length === 0 ? [["busy", running, () => el("div", { className: "working" }, el("i"), running.length ? `Using ${named(running)}` : "Thinking")]] : []),
+			...queued.map((message) => [message.requestId, message, () => el("div", { className: "message user waiting" }, el("p", { textContent: message.text }), el("p", { className: "soft", textContent: "Waiting" }))]),
+			...(failure ? [["failure", failure, () => el("p", { className: "soft", textContent: FAILURES[failure] ?? `No answer: ${failure}` })]] : []),
+		]);
+		list($("asks"), asks.map((task) => [task.id, task.ask, () => askNode(task)]));
+		$("stop").hidden = !busy;
+		renderUsage(usage);
+		toEnd();
+	}
+
+	function askNode({ id: taskId, ask }) {
+		const settle = (send) => send.catch((error) => error.status !== 409 && alert(error.message));
+		if (ask.question !== undefined) {
+			const answer = el("input", { required: true, placeholder: "Your answer", ariaLabel: ask.question });
+			return el("div", { className: "ask" }, el("p", { textContent: ask.question }), el("form", { onsubmit: (event) => { event.preventDefault(); settle(client.answer(id, taskId, answer.value)); } }, answer, el("button", { className: "main", textContent: "Answer" })));
+		}
+		return el("div", { className: "ask" },
+			el("p", {}, "Allow ", el("strong", { textContent: ask.tool }), ask.reason ? `? Reason to ask: ${ask.reason}.` : "?"),
+			el("p", { className: "soft", textContent: Object.entries(ask.arguments ?? {}).map(([name, value]) => `${name}: ${typeof value === "string" ? value : JSON.stringify(value)}`).join("\n") }),
+			el("div", { className: "row" }, el("button", { className: "main", textContent: "Allow", onclick: () => settle(client.decide(id, taskId, true)) }), el("button", { textContent: "Refuse", onclick: () => settle(client.decide(id, taskId, false)) })));
+	}
+
+	const STATUS = { queued: "waiting to start", working: "working", failed: "failed", cancelled: "cancelled" };
+	function renderUsage(usage) {
+		$("meter").hidden = usage === undefined;
+		const shown = usage !== undefined && sessionStorage.getItem("usage") === "open";
+		$("usage").hidden = !shown;
+		$("app").classList.toggle("usage", shown);
+		$("meter").setAttribute("aria-expanded", shown);
+		if (usage === undefined) return;
+		const own = usage.agents[0];
+		const full = percent(own.context);
+		$("meter").replaceChildren(ring(own.context, 20), el("span", { className: "num", textContent: `${full === undefined ? "" : `${full} context · `}${dollars(usage.cost)}` }));
+		$("meter").title = "Context and cost";
+		$("total").replaceChildren(el("strong", { textContent: dollars(usage.cost) }), el("span", { className: "soft", textContent: usage.agents.length + usage.more === 1 ? "this chat so far" : `this chat so far, with ${usage.agents.length + usage.more - 1} more ${usage.agents.length + usage.more === 2 ? "agent" : "agents"}` }));
+		const { input, output, cacheRead, cacheWrite, total } = usage.tokens;
+		$("tokens").replaceChildren(...[["Input", input], ["Read from cache", cacheRead], ["Written to cache", cacheWrite], ["Output", output], ["All tokens", total]].flatMap(([name, n]) => [el("dt", { textContent: name }), el("dd", { textContent: count(n) })]));
+
+		// Each agent after the one that started it.
+		const under = Map.groupBy(usage.agents.slice(1), (agent) => (usage.agents.some((each) => each.id === agent.parent) ? agent.parent : own.id));
+		const rows = [];
+		const add = (agent, depth) => {
+			rows.push([agent.id, [agent, depth], () => agentNode(agent, depth)]);
+			for (const each of under.get(agent.id) ?? []) add(each, depth + 1);
+		};
+		add(own, 0);
+		list($("agents"), rows);
+		$("more").textContent = usage.more ? `And ${count(usage.more)} started earlier, counted above.` : "";
+	}
+	function agentNode({ label, status, model, context, cost, tokens }, depth) {
+		const full = percent(context);
+		const room = context === undefined ? "context not known yet" : context.window ? `${full} of ${short.format(context.window)} context` : `${short.format(context.tokens)} in context`;
+		const node = el("li", {}, ring(context, 30), el("span", { className: "name", textContent: depth === 0 ? "This chat" : label, title: label }), el("span", { className: "num", textContent: dollars(cost) }));
+		const detail = el("span", { className: "detail num" });
+		if (STATUS[status]) detail.append(el("span", { className: `dot ${status}` }, ...(status === "working" ? [el("i")] : []), STATUS[status]), tokens.total ? " · " : "");
+		if (tokens.total || !STATUS[status]) detail.append(`${room} · ${short.format(tokens.total)} tokens`);
+		detail.append(...(model ? [el("br"), model.slice(model.indexOf("/") + 1)] : []));
+		node.append(detail);
+		node.style.marginLeft = `${Math.min(depth, 4) * 18}px`;
+		return node;
+	}
+	const toggleUsage = (open) => {
+		sessionStorage.setItem("usage", open ? "open" : "closed");
+		renderUsage(state?.usage);
+		(open ? $("close") : $("meter")).focus();
 	};
-	const signIn = (needed) => {
-		$("signin").hidden = !needed;
-		$("chat").hidden = needed;
-	};
-	function render(state) {
-		const names = { user: "You", assistant: "Agent", task: "Background task" };
-		$("messages").replaceChildren(
-			...state.messages.map((message) => line(names[message.role], message.text || `(used ${message.tools?.join(", ")})`)),
-			...state.queued.map((message) => line("You, waiting", message.text)),
-			...(state.writing ? [line("Agent, writing", state.writing)] : state.busy ? [line("Agent", state.running.length ? `working: ${state.running.join(", ")}` : "…")] : []),
-			...(state.failure ? [line("No answer", state.failure)] : []),
-		);
-		$("tasks").replaceChildren(
-			...state.tasks.filter((task) => task.status === "working").map((task) => {
-				const box = el("div", "", { className: "task" });
-				const row = el("div", "", { className: "row" });
-				if (task.ask?.tool) {
-					box.append(`Allow ${task.ask.tool} ${JSON.stringify(task.ask.arguments)}?`, row);
-					row.append(el("button", "Allow", { onclick: () => client.decide(id, task.id, true) }), el("button", "Refuse", { onclick: () => client.decide(id, task.id, false) }));
-				} else if (task.ask) {
-					box.append(task.ask.question, row);
-					row.append(el("button", "Answer", { onclick: () => { const answer = prompt(task.ask.question); if (answer) client.answer(id, task.id, answer); } }));
-				} else {
-					box.append(`${task.label} is working`, row);
-					if (task.kind === "agent") row.append(el("button", "Cancel", { onclick: () => client.cancel(id, task.id) }));
-				}
-				return box;
-			}),
-		);
-		$("stop").hidden = !state.busy;
+	$("meter").onclick = () => toggleUsage($("usage").hidden);
+	$("close").onclick = () => toggleUsage(false);
+
+	async function listChats() {
+		const { chats } = await client.list();
+		list($("chats"), chats.map((chat) => [chat.id, [chat.title, chat.id === id], () => { const node = el("button", { textContent: chat.title, title: chat.title, onclick: () => open(chat.id) }); node.setAttribute("aria-current", chat.id === id); return node; }]));
+		return chats;
 	}
 	async function open(next) {
 		unfollow();
-		id = next;
+		[id, state, near] = [next, undefined, true];
+		$("app").classList.remove("chats");
 		$("messages").replaceChildren();
-		$("tasks").replaceChildren();
-		if (id) unfollow = client.follow(id, render, (error) => (error.status === 401 ? signIn(true) : start()));
-		const { chats } = await client.list();
-		$("chats").replaceChildren(...(id ? [] : [el("option", "New chat", { value: "" })]), ...chats.map((chat) => el("option", chat.title, { value: chat.id, selected: chat.id === id })));
+		render();
+		if (id) {
+			let title;
+			unfollow = client.follow(id, (now) => {
+				state = now;
+				render();
+				if (title !== now.title) { title = now.title; void listChats(); }
+			}, () => start());
+		}
+		$("say").focus();
+		await listChats();
 	}
 	async function start() {
 		try {
 			const { chats } = await client.list();
-			signIn(false);
+			$("signin").hidden = true;
+			$("app").hidden = false;
 			await open(chats[0]?.id);
 		} catch (error) {
 			if (error.status !== 401) throw error;
-			signIn(true);
+			$("signin").hidden = false;
+			$("app").hidden = true;
 		}
 	}
-	$("signin").onsubmit = async (event) => {
+	async function say(content) {
+		near = true;
+		if (id) await client.send(id, content);
+		else await open((await client.create({ content })).id);
+	}
+	$("signin").querySelector("form").onsubmit = async (event) => {
 		event.preventDefault();
 		await fetch("/sign-in", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: $("name").value }) });
 		await start();
@@ -99,12 +346,21 @@
 		const content = $("say").value;
 		if (!content.trim()) return;
 		$("say").value = "";
-		if (id) await client.send(id, content);
-		else await open((await client.create({ content })).id);
+		try {
+			await say(content);
+		} catch (error) {
+			$("say").value ||= content;
+			alert(`Not sent: ${error.message}`);
+		}
+	};
+	$("say").onkeydown = (event) => {
+		if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+		event.preventDefault();
+		$("send").requestSubmit();
 	};
 	$("stop").onclick = () => client.stop(id);
-	$("new").onclick = () => open(undefined);
-	$("chats").onchange = (event) => event.target.value && open(event.target.value);
+	$("new").onclick = $("new-top").onclick = () => open(undefined);
+	$("menu").onclick = () => $("app").classList.toggle("chats");
 	await start();
 </script>
 </html>

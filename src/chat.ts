@@ -3,15 +3,16 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { type DocumentId, type EntryRecord, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
-import { type ChatInfo, type ChatMessage, type ChatPatch, type ChatState, type ChatTask, patchOf, type QueuedMessage } from "./chat-state.ts";
+import { type ChatAgentUsage, type ChatInfo, type ChatMessage, type ChatPatch, type ChatState, type ChatTask, type ChatUsage, patchOf, type QueuedMessage } from "./chat-state.ts";
 import type { SessionWatch } from "./feed.ts";
 import type { Harbor } from "./harbor.ts";
 import { INPUT_KIND, type StoredInput } from "./host.ts";
 import { PgStorage } from "./pg-storage.ts";
 import type { ApprovalRequest, TaskInfo } from "./tasks.ts";
 import { textOf } from "./transcript.ts";
+import type { AgentUsage } from "./usage.ts";
 
-export type { ChatInfo, ChatMessage, ChatPatch, ChatState, ChatTask, QueuedMessage };
+export type { ChatAgentUsage, ChatInfo, ChatMessage, ChatPatch, ChatState, ChatTask, ChatUsage, QueuedMessage };
 
 /** Who a request is from, as your sign-in says. */
 export interface ChatUser {
@@ -38,6 +39,8 @@ export interface ChatOptions {
 	readonly mayAnswer?: (task: TaskInfo, user: ChatUser) => boolean;
 	/** A message as its user sees it. Change it, or leave it out by returning `undefined`. `entry` is what is stored. */
 	readonly show?: (message: ChatMessage, entry: EntryRecord) => ChatMessage | undefined;
+	/** Show users what their chat spent, by agent, in tokens and dollars, and how full each agent's context is: `state.usage`. Default false. */
+	readonly usage?: boolean;
 	/** The longest message taken, in characters. Default 32,000. */
 	readonly maxMessageChars?: number;
 	/** How often an open stream looks for what is not announced, such as its tasks. Default 1.5 s. */
@@ -58,6 +61,7 @@ export interface ChatEndpoint {
 
 const MESSAGES = 100;
 const TASKS = 50;
+const AGENTS = 50;
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** What a chat's session is called: an id a client made up never names another session. */
 const PREFIX = "chat-";
@@ -99,11 +103,12 @@ export function createChatEndpoint(harbor: Harbor, options: ChatOptions): ChatEn
 	if (names.length === 0) throw new Error("A chat endpoint needs at least one agent");
 	const mayAnswer = options.mayAnswer ?? ((task: TaskInfo) => task.kind === "question" || task.kind === "approval");
 	const maxChars = options.maxMessageChars ?? 32_000;
+	const refreshMs = options.refreshMs ?? 1500;
 	const streams = new Set<() => void>();
 
 	/** The chat if it is this user's. To anyone else it does not exist. */
 	const find = async (id: string, user: ChatUser): Promise<ChatRow> => {
-		const found = await pool.query<ChatRow>("SELECT session_id, agent, title, created_at, updated_at FROM pw_chats WHERE session_id = $1 AND owner = $2", [PREFIX + id, user.id]);
+		const found = await pool.query<ChatRow>("SELECT session_id, agent, title, created_at, updated_at FROM ph_chats WHERE session_id = $1 AND owner = $2", [PREFIX + id, user.id]);
 		if (found.rows[0] === undefined) throw missing();
 		return found.rows[0];
 	};
@@ -112,7 +117,7 @@ export function createChatEndpoint(harbor: Harbor, options: ChatOptions): ChatEn
 	const messagesOf = async (sessionId: string, entries: readonly EntryRecord[]): Promise<ChatMessage[]> => {
 		if (entries.length === 0) return [];
 		const placed = await pool.query<{ request_id: string; entry: string }>(
-			`SELECT request_id, record::json ->> 'entry' AS entry FROM pw_submissions
+			`SELECT request_id, record::json ->> 'entry' AS entry FROM ph_submissions
 			 WHERE session_id = $1 AND conversation_id = $2 AND request_id IS NOT NULL AND record::json ->> 'entry' = ANY($3)`,
 			[sessionId, ROOT_CONVERSATION_ID, entries.filter((entry) => entry.kind === "pi.user").map((entry) => String(entry.id))],
 		);
@@ -144,12 +149,12 @@ export function createChatEndpoint(harbor: Harbor, options: ChatOptions): ChatEn
 	const queuedIn = async (sessionId: string, last: number): Promise<QueuedMessage[]> => {
 		for (let tries = 1; ; tries++) {
 			const waiting = await pool.query<{ request_id: string; input: string | null; entry: string | null; id: string | null }>(
-				`SELECT c.request_id, c.input, NULL AS entry, NULL AS id FROM pw_calls c WHERE c.session_id = $1 AND c.kind = $2 AND c.status IN ('pending', 'parked') AND c.request_id NOT LIKE 'task:%'
-				   AND NOT EXISTS (SELECT 1 FROM pw_submissions s WHERE s.session_id = c.session_id AND s.conversation_id = $3 AND s.request_id = c.request_id)
+				`SELECT c.request_id, c.input, NULL AS entry, NULL AS id FROM ph_calls c WHERE c.session_id = $1 AND c.kind = $2 AND c.status IN ('pending', 'parked') AND c.request_id NOT LIKE 'task:%'
+				   AND NOT EXISTS (SELECT 1 FROM ph_submissions s WHERE s.session_id = c.session_id AND s.conversation_id = $3 AND s.request_id = c.request_id)
 				 UNION ALL
-				 SELECT s.request_id, NULL, NULL, s.id::text FROM pw_submissions s WHERE s.session_id = $1 AND s.conversation_id = $3 AND s.status = 'queued' AND s.request_id NOT LIKE 'task:%'
+				 SELECT s.request_id, NULL, NULL, s.id::text FROM ph_submissions s WHERE s.session_id = $1 AND s.conversation_id = $3 AND s.status = 'queued' AND s.request_id NOT LIKE 'task:%'
 				 UNION ALL
-				 SELECT s.request_id, NULL, e.record, s.id::text FROM pw_entries e JOIN pw_submissions s ON s.session_id = e.session_id AND s.conversation_id = e.conversation_id AND s.record::json ->> 'entry' = e.id::text
+				 SELECT s.request_id, NULL, e.record, s.id::text FROM ph_entries e JOIN ph_submissions s ON s.session_id = e.session_id AND s.conversation_id = e.conversation_id AND s.record::json ->> 'entry' = e.id::text
 				 WHERE e.session_id = $1 AND e.conversation_id = $3 AND e.id > $4 AND s.request_id NOT LIKE 'task:%'`,
 				[sessionId, INPUT_KIND, ROOT_CONVERSATION_ID, last],
 			);
@@ -200,15 +205,37 @@ export function createChatEndpoint(harbor: Harbor, options: ChatOptions): ChatEn
 		};
 	};
 
+	const usageIn = async (sessionId: string): Promise<ChatUsage | undefined> => {
+		const used = await harbor.sessions.get(sessionId).usage();
+		if (used === undefined) return undefined;
+		const idOf = (id: string) => (id === sessionId ? id.slice(PREFIX.length) : id);
+		const [own, ...under] = used.agents as [AgentUsage, ...AgentUsage[]];
+		const shown = [own, ...under.slice(-(AGENTS - 1))].map(({ sessionId: id, parent, label, status, model, context, cost, tokens }): ChatAgentUsage => ({
+			id: idOf(id),
+			...(parent === undefined ? {} : { parent: idOf(parent) }),
+			label,
+			...(status === undefined ? {} : { status }),
+			...(model === undefined ? {} : { model }),
+			...(context === undefined ? {} : { context }),
+			cost,
+			tokens,
+		}));
+		return { cost: used.cost, tokens: used.tokens, agents: shown, more: used.agents.length - shown.length };
+	};
+
 	/** The chat as it is now. What is asked for in here is only what the watched session does not say. */
-	const stateOf = async (row: ChatRow, user: ChatUser, watch: SessionWatch, known?: { entries: readonly EntryRecord[]; messages: readonly ChatMessage[] }) => {
+	const stateOf = async (row: ChatRow, user: ChatUser, watch: SessionWatch, known?: { entries: readonly EntryRecord[]; messages: readonly ChatMessage[]; usage: ChatUsage | undefined; usedAt: number }) => {
 		const root = watch.value.conversations.get(ROOT_CONVERSATION_ID);
 		const entries = root?.entries ?? [];
-		const [messages, queued, all, title] = await Promise.all([
+		// Not at every piece of an answer: only answers that ended change it.
+		const reuse = known !== undefined && known.entries === entries && Date.now() - known.usedAt < refreshMs;
+		const usedAt = reuse ? known.usedAt : Date.now();
+		const [messages, queued, all, title, usage] = await Promise.all([
 			known !== undefined && known.entries === entries ? known.messages : messagesOf(row.session_id, entries.slice(-MESSAGES)),
 			queuedIn(row.session_id, entries.at(-1)?.id ?? 0),
 			harbor.tasks.list({ under: row.session_id, limit: TASKS }),
-			pool.query<{ title: string }>("SELECT title FROM pw_chats WHERE session_id = $1", [row.session_id]),
+			pool.query<{ title: string }>("SELECT title FROM ph_chats WHERE session_id = $1", [row.session_id]),
+			options.usage !== true ? undefined : reuse ? known.usage : usageIn(row.session_id),
 		]);
 		if (title.rows[0] === undefined) throw missing();
 		const live = root?.live;
@@ -224,8 +251,9 @@ export function createChatEndpoint(harbor: Harbor, options: ChatOptions): ChatEn
 			busy: live?.run !== undefined || queued.length > 0,
 			...(failure === undefined ? {} : { failure }),
 			tasks: all.map((task) => taskOf(task, user)),
+			...(usage === undefined ? {} : { usage }),
 		};
-		return { state, known: { entries, messages } };
+		return { state, known: { entries, messages, usage, usedAt } };
 	};
 
 	const now = async (row: ChatRow, user: ChatUser): Promise<ChatState> => {
@@ -309,7 +337,7 @@ export function createChatEndpoint(harbor: Harbor, options: ChatOptions): ChatEn
 						options.onerror?.(error);
 						return end();
 					}
-					timers.push(setInterval(() => void tell(), options.refreshMs ?? 1500));
+					timers.push(setInterval(() => void tell(), refreshMs));
 					timers.push(setInterval(() => write(": beat\n\n"), 15_000));
 					timers.push(setTimeout(() => end(), options.maxStreamMs ?? 600_000));
 					await tell();
@@ -365,10 +393,10 @@ export function createChatEndpoint(harbor: Harbor, options: ChatOptions): ChatEn
 		const client = await pool.connect();
 		try {
 			await client.query("BEGIN");
-			const made = await client.query("INSERT INTO pw_chats (session_id, owner, agent, title) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING", [sessionId, user.id, agent, titleOf(content ?? "")]);
+			const made = await client.query("INSERT INTO ph_chats (session_id, owner, agent, title) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING", [sessionId, user.id, agent, titleOf(content ?? "")]);
 			if (made.rowCount === 0) {
 				// Made by an earlier try of this request, or not this user's.
-				const mine = await client.query("SELECT 1 FROM pw_chats WHERE session_id = $1 AND owner = $2", [sessionId, user.id]);
+				const mine = await client.query("SELECT 1 FROM ph_chats WHERE session_id = $1 AND owner = $2", [sessionId, user.id]);
 				if (mine.rowCount === 0) throw new Refused(409, "that id is taken");
 			} else await harbor.sessions.create(options.agents[agent] as string, { id: sessionId, on: client });
 			if (content !== undefined) await harbor.sessions.get(sessionId).send(content, { requestId, data: dataOf(user), on: client });
@@ -389,7 +417,7 @@ export function createChatEndpoint(harbor: Harbor, options: ChatOptions): ChatEn
 		if (before === null && url.searchParams.has("before")) throw new Refused(400, "before is not a cursor");
 		const found = await pool.query<ChatRow & { cursor: string }>(
 			`SELECT session_id, agent, title, created_at, updated_at, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') || '_' || substr(session_id, ${PREFIX.length + 1}) AS cursor
-			 FROM pw_chats WHERE owner = $1 AND ($2::timestamptz IS NULL OR (updated_at, session_id) < ($2::timestamptz, $3))
+			 FROM ph_chats WHERE owner = $1 AND ($2::timestamptz IS NULL OR (updated_at, session_id) < ($2::timestamptz, $3))
 			 ORDER BY updated_at DESC, session_id DESC LIMIT $4`,
 			[user.id, before?.[1] ?? null, before === null ? null : PREFIX + before[2], limit + 1],
 		);
@@ -402,7 +430,7 @@ export function createChatEndpoint(harbor: Harbor, options: ChatOptions): ChatEn
 		const limit = Math.min(200, Math.max(1, Number(url.searchParams.get("limit")) || MESSAGES));
 		if (!Number.isSafeInteger(before)) throw new Refused(400, "before must be a message's id");
 		const found = await pool.query<{ record: string }>(
-			"SELECT record FROM pw_entries WHERE session_id = $1 AND conversation_id = $2 AND id < $3 AND record::json ->> 'kind' IN ('pi.user', 'pi.assistant') ORDER BY id DESC LIMIT $4",
+			"SELECT record FROM ph_entries WHERE session_id = $1 AND conversation_id = $2 AND id < $3 AND record::json ->> 'kind' IN ('pi.user', 'pi.assistant') ORDER BY id DESC LIMIT $4",
 			[row.session_id, ROOT_CONVERSATION_ID, before, limit + 1],
 		);
 		const entries = found.rows.slice(0, limit).map((each) => JSON.parse(each.record) as EntryRecord).reverse();
@@ -465,7 +493,7 @@ export function createChatEndpoint(harbor: Harbor, options: ChatOptions): ChatEn
 				const content = contentOf(body);
 				const requestId = requestIdOf(body);
 				await session.send(content, { requestId, data: dataOf(user) });
-				await pool.query("UPDATE pw_chats SET updated_at = now(), title = CASE WHEN title = $2 THEN $3 ELSE title END WHERE session_id = $1", [row.session_id, titleOf(""), titleOf(content)]);
+				await pool.query("UPDATE ph_chats SET updated_at = now(), title = CASE WHEN title = $2 THEN $3 ELSE title END WHERE session_id = $1", [row.session_id, titleOf(""), titleOf(content)]);
 				return json({ requestId }, 202);
 			}
 			case "POST :id/stop":
@@ -475,7 +503,7 @@ export function createChatEndpoint(harbor: Harbor, options: ChatOptions): ChatEn
 			case "PATCH :id": {
 				const { title } = await bodyOf(request);
 				if (typeof title !== "string" || title.trim() === "" || title.includes("\0")) throw new Refused(400, "title is required");
-				await pool.query("UPDATE pw_chats SET title = $2 WHERE session_id = $1", [row.session_id, titleOf(title)]);
+				await pool.query("UPDATE ph_chats SET title = $2 WHERE session_id = $1", [row.session_id, titleOf(title)]);
 				return json(infoOf(await find(id, user)));
 			}
 			case "DELETE :id":

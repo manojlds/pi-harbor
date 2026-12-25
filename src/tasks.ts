@@ -82,7 +82,7 @@ export interface TaskInfo {
 }
 
 /** What is delivered to the waiting call: the task's id. Its outcome is read from its row. */
-export const TaskSettled = defineSignal({ name: "pw.task-settled", version: 1, schema: obj({ id: str() }) });
+export const TaskSettled = defineSignal({ name: "ph.task-settled", version: 1, schema: obj({ id: str() }) });
 
 /** What a parked call returns to Pi Durable. */
 export type Park = { readonly kind: "sleep"; readonly signals: readonly SignalKey<{ id: string }>[]; readonly until?: number };
@@ -138,21 +138,21 @@ export async function startTask(sql: Sql, task: TaskSpec, { id, sessionId, notif
 	if (task.agent === undefined && (task.kind === "agent" || task.kind === "")) throw new Error(`A task's kind cannot be "${task.kind}"`);
 	const input = task.agent === undefined ? (task.data ?? null) : { content: task.content, ...(task.data === undefined ? {} : { data: task.data }) };
 	if (task.agent !== undefined && task.session !== undefined) {
-		const found = await sql.query<{ agent: string }>("SELECT agent FROM pw_sessions WHERE session_id = $1", [task.session]);
+		const found = await sql.query<{ agent: string }>("SELECT agent FROM ph_sessions WHERE session_id = $1", [task.session]);
 		if (found.rows[0]?.agent !== task.agent) throw new Error(`No session ${task.session} of ${task.agent}`);
 	}
 	const waiting = typeof notify === "object" ? notify : undefined;
 	const started = await sql.query<{ depth: number }>(
 		// A session that is being deleted starts nothing: this waits for the delete, and then finds no session.
-		`WITH starter AS (SELECT 1 FROM pw_sessions WHERE session_id = $2 FOR KEY SHARE),
-		 parent AS (SELECT coalesce((SELECT max(depth) FROM pw_work WHERE runs_in = $2), 0) + 1 AS depth),
+		`WITH starter AS (SELECT 1 FROM ph_sessions WHERE session_id = $2 FOR KEY SHARE),
+		 parent AS (SELECT coalesce((SELECT max(depth) FROM ph_work WHERE runs_in = $2), 0) + 1 AS depth),
 		 new AS (
-			INSERT INTO pw_work (id, session_id, kind, agent, label, input, waiter, key, notify, owner, meta, runs_in, group_id, at_once, held, depth)
+			INSERT INTO ph_work (id, session_id, kind, agent, label, input, waiter, key, notify, owner, meta, runs_in, group_id, at_once, held, depth)
 			SELECT $1, $2, $3, $4, $5, $6, $7::bigint, $8, $9, $11, $12, $13, $14, $15::integer, $14::text IS NOT NULL, depth FROM parent WHERE depth <= $10::bigint AND ($2::text IS NULL OR EXISTS (SELECT 1 FROM starter))
 			ON CONFLICT (id) DO NOTHING RETURNING id, agent, input, runs_in, held),
-		 made AS (INSERT INTO pw_sessions (session_id, agent) SELECT runs_in, agent FROM new WHERE agent IS NOT NULL AND NOT held ON CONFLICT DO NOTHING),
+		 made AS (INSERT INTO ph_sessions (session_id, agent) SELECT runs_in, agent FROM new WHERE agent IS NOT NULL AND NOT held ON CONFLICT DO NOTHING),
 		 sent AS (
-			INSERT INTO pw_calls (session_id, request_id, kind, input) SELECT runs_in, id, '${TASK_KIND}', input FROM new WHERE agent IS NOT NULL AND NOT held
+			INSERT INTO ph_calls (session_id, request_id, kind, input) SELECT runs_in, id, '${TASK_KIND}', input FROM new WHERE agent IS NOT NULL AND NOT held
 			RETURNING session_id)
 		 SELECT depth, (SELECT pg_notify('${CALLS_CHANNEL}', session_id) FROM sent) FROM parent`,
 		[
@@ -183,7 +183,7 @@ async function startInGroup(pool: Pool, task: AgentTask, options: StartOptions &
 	try {
 		await client.query("BEGIN");
 		await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 7274002))", [group.id]);
-		const found = await client.query<{ others: number; there: boolean }>("SELECT count(*)::int AS others, coalesce(bool_or(id = $2), false) AS there FROM pw_work WHERE group_id = $1", [group.id, id]);
+		const found = await client.query<{ others: number; there: boolean }>("SELECT count(*)::int AS others, coalesce(bool_or(id = $2), false) AS there FROM ph_work WHERE group_id = $1", [group.id, id]);
 		const { others, there } = found.rows[0] as { others: number; there: boolean };
 		if (!there) {
 			if (others >= group.limit) throw new Error(`All ${group.limit} agent runs allowed here are used`);
@@ -206,7 +206,7 @@ async function startInGroup(pool: Pool, task: AgentTask, options: StartOptions &
  */
 export async function startHeld(pool: Pool): Promise<number> {
 	// Most passes find nothing: look first without a transaction.
-	if ((await pool.query("SELECT 1 FROM pw_work WHERE held AND status = 'working' LIMIT 1")).rowCount === 0) return 0;
+	if ((await pool.query("SELECT 1 FROM ph_work WHERE held AND status = 'working' LIMIT 1")).rowCount === 0) return 0;
 	const client = await pool.connect();
 	try {
 		await client.query("BEGIN");
@@ -216,18 +216,18 @@ export async function startHeld(pool: Pool): Promise<number> {
 		if (lock.rows[0]?.got) {
 			const rows = await client.query(
 				`WITH line AS (
-					SELECT id, session_id, group_id, row_number() OVER (PARTITION BY group_id ORDER BY at, id) AS place FROM pw_work WHERE held AND status = 'working'),
+					SELECT id, session_id, group_id, row_number() OVER (PARTITION BY group_id ORDER BY at, id) AS place FROM ph_work WHERE held AND status = 'working'),
 				 room AS (
-					SELECT group_id, max(at_once) - count(*) FILTER (WHERE NOT held AND status = 'working') AS free FROM pw_work
+					SELECT group_id, max(at_once) - count(*) FILTER (WHERE NOT held AND status = 'working') AS free FROM ph_work
 					WHERE group_id IN (SELECT group_id FROM line) GROUP BY group_id),
 				 -- A session that is being deleted starts nothing, and one that is not cannot be deleted until this is stored.
-				 starter AS (SELECT session_id FROM pw_sessions WHERE session_id IN (SELECT session_id FROM line) FOR KEY SHARE SKIP LOCKED),
+				 starter AS (SELECT session_id FROM ph_sessions WHERE session_id IN (SELECT session_id FROM line) FOR KEY SHARE SKIP LOCKED),
 				 new AS (
-					UPDATE pw_work SET held = false WHERE status = 'working'
+					UPDATE ph_work SET held = false WHERE status = 'working'
 					  AND id IN (SELECT id FROM line JOIN room USING (group_id) JOIN starter USING (session_id) WHERE place <= free)
 					RETURNING id, agent, input, runs_in),
-				 made AS (INSERT INTO pw_sessions (session_id, agent) SELECT runs_in, agent FROM new ON CONFLICT DO NOTHING),
-				 sent AS (INSERT INTO pw_calls (session_id, request_id, kind, input) SELECT runs_in, id, '${TASK_KIND}', input FROM new RETURNING session_id)
+				 made AS (INSERT INTO ph_sessions (session_id, agent) SELECT runs_in, agent FROM new ON CONFLICT DO NOTHING),
+				 sent AS (INSERT INTO ph_calls (session_id, request_id, kind, input) SELECT runs_in, id, '${TASK_KIND}', input FROM new RETURNING session_id)
 				 SELECT pg_notify('${CALLS_CHANNEL}', session_id) FROM sent`,
 			);
 			started = rows.rows.length;
@@ -254,20 +254,20 @@ export async function settleTask(sql: Sql, id: string, outcome: TaskOutcome, hel
 		outcome.status === "done" ? `finished:\n\n${outcome.text}` : outcome.status === "failed" ? `failed: ${outcome.reason}` : `was cancelled${outcome.reason === undefined ? "" : `: ${outcome.reason}`}`;
 	const settled = await sql.query(
 		`WITH ended AS (
-			UPDATE pw_work w SET status = $2, outcome = $3, settled_at = now()
+			UPDATE ph_work w SET status = $2, outcome = $3, settled_at = now()
 			WHERE id = $1 AND status = 'working'
-			  AND ($5::bigint IS NULL OR EXISTS (SELECT 1 FROM pw_sessions s WHERE s.session_id = w.session_id AND s.epoch = $5))
+			  AND ($5::bigint IS NULL OR EXISTS (SELECT 1 FROM ph_sessions s WHERE s.session_id = w.session_id AND s.epoch = $5))
 			RETURNING id, session_id, runs_in, label, waiter, key, notify, held),
 		 told AS (
-			INSERT INTO pw_calls (session_id, request_id, kind, input)
+			INSERT INTO ph_calls (session_id, request_id, kind, input)
 			SELECT session_id, 'task:' || id,
 				CASE notify WHEN 'signal' THEN '${SIGNAL_KIND}' ELSE '${INPUT_KIND}' END,
 				CASE notify WHEN 'signal' THEN json_build_object('waiter', waiter, 'key', key, 'id', id)::text
 					ELSE json_build_object('content', 'Background task "' || label || '" ' || $4::text, 'data', json_build_object('taskId', id))::text END
-			FROM ended WHERE notify IS NOT NULL AND EXISTS (SELECT 1 FROM pw_sessions s WHERE s.session_id = ended.session_id)
+			FROM ended WHERE notify IS NOT NULL AND EXISTS (SELECT 1 FROM ph_sessions s WHERE s.session_id = ended.session_id)
 			ON CONFLICT (session_id, request_id) DO NOTHING RETURNING session_id),
 		 stopped AS (
-			INSERT INTO pw_calls (session_id, request_id, kind, input)
+			INSERT INTO ph_calls (session_id, request_id, kind, input)
 			SELECT runs_in, 'cancel:' || id, '${ABORT_KIND}', json_build_object('task', id)::text FROM ended WHERE runs_in IS NOT NULL AND NOT held AND $2 = 'cancelled'
 			ON CONFLICT (session_id, request_id) DO NOTHING RETURNING session_id)
 		 SELECT pg_notify('${DONE_CHANNEL}', id) FROM ended
@@ -299,7 +299,7 @@ const infoOf = (row: Row): TaskInfo => ({
 const COLUMNS = "id, session_id, kind, agent, runs_in, label, input, status, outcome, at, settled_at, owner, meta, held";
 
 export async function getTasks(sql: Sql, ids: readonly string[]): Promise<Map<string, TaskInfo>> {
-	const rows = await sql.query<Row>(`SELECT ${COLUMNS} FROM pw_work WHERE id = ANY($1)`, [ids]);
+	const rows = await sql.query<Row>(`SELECT ${COLUMNS} FROM ph_work WHERE id = ANY($1)`, [ids]);
 	return new Map(rows.rows.map((row) => [row.id, infoOf(row)]));
 }
 
@@ -315,9 +315,9 @@ export interface TaskQuery {
 export async function listTasks(sql: Sql, query: TaskQuery): Promise<TaskInfo[]> {
 	const rows = await sql.query<Row>(
 		`WITH RECURSIVE tree AS (
-			SELECT id, runs_in FROM pw_work WHERE session_id = $1
-			UNION SELECT w.id, w.runs_in FROM pw_work w JOIN tree t ON w.session_id = t.runs_in)
-		 SELECT ${COLUMNS} FROM pw_work
+			SELECT id, runs_in FROM ph_work WHERE session_id = $1
+			UNION SELECT w.id, w.runs_in FROM ph_work w JOIN tree t ON w.session_id = t.runs_in)
+		 SELECT ${COLUMNS} FROM ph_work
 		 WHERE ($1::text IS NULL OR id IN (SELECT id FROM tree)) AND ($2::text IS NULL OR status = $2) AND ($3::text IS NULL OR kind = $3)
 		 ORDER BY at DESC, id LIMIT $4`,
 		[query.under ?? null, query.status ?? null, query.kind ?? null, query.limit ?? 100],
@@ -326,7 +326,7 @@ export async function listTasks(sql: Sql, query: TaskQuery): Promise<TaskInfo[]>
 }
 
 async function cancelQueued(pool: Pool, groupId: string): Promise<void> {
-	const queued = await pool.query<{ id: string }>("SELECT id FROM pw_work WHERE group_id = $1 AND held AND status = 'working' ORDER BY at DESC, id DESC", [groupId]);
+	const queued = await pool.query<{ id: string }>("SELECT id FROM ph_work WHERE group_id = $1 AND held AND status = 'working' ORDER BY at DESC, id DESC", [groupId]);
 	for (const { id } of queued.rows) await settleTask(pool, id, { status: "cancelled", reason: "aborted" });
 }
 
@@ -349,7 +349,7 @@ export function heldTasks(sql: Pool, sessionId: string): HeldTasks {
 			if (waiting.length > 0) {
 				// One deadline for the call, whatever wakes it before.
 				const names = [...ids.keys()].sort().join(",");
-				const until = options.timeoutMs === undefined ? undefined : await api.memo(`pw.until:${names}`, api.now() + options.timeoutMs, context);
+				const until = options.timeoutMs === undefined ? undefined : await api.memo(`ph.until:${names}`, api.now() + options.timeoutMs, context);
 				return { park: { kind: "sleep" as const, signals: waiting.map((key) => TaskSettled.key(key)), ...(until === undefined ? {} : { until }) } };
 			}
 			const ended = await getTasks(sql, [...ids.values()]);
@@ -401,16 +401,18 @@ export function delegateTool(
 		parameters: obj({
 			agent: oneOf(names),
 			task: str(),
+			title: opt(str({ description: "What it is about in two to five words, shown to the user" })),
 			...(options.background === true ? { background: opt(bool({ description: "Go on without waiting; the answer arrives later as a message" })) } : {}),
 		}),
 		replay: "safe",
 		execute: async (args, api, context) => {
-			const { agent, task, background } = args as { agent: string; task: string; background?: boolean };
+			const { agent, task, title, background } = args as { agent: string; task: string; title?: string; background?: boolean };
+			const spec = { agent, content: task, ...(title?.trim() ? { label: title.trim().slice(0, 100) } : {}) };
 			if (always || background === true) {
-				await session.tasks.background(api, "background", { agent, content: task });
+				await session.tasks.background(api, "background", spec);
 				return { output: [{ type: "text", text: `${agent} is working on it in the background. Its answer will arrive as a message.` }] };
 			}
-			const ran = await session.tasks.run(api, { task: { agent, content: task } }, context, { timeoutMs: options.timeoutMs });
+			const ran = await session.tasks.run(api, { task: spec }, context, { timeoutMs: options.timeoutMs });
 			if (ran.park !== undefined) return ran.park;
 			const outcome = ran.outcomes.task;
 			if (outcome.status === "done") return { output: [{ type: "text", text: outcome.text }] };
@@ -459,7 +461,7 @@ export function approvals(
 	},
 ) {
 	return defineExtension({
-		name: "pw-approvals",
+		name: "ph-approvals",
 		hooks: [
 			hook(ToolTask, {
 				beforeTool: async (call, api, context) => {

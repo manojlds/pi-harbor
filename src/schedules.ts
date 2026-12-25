@@ -33,14 +33,14 @@ export async function setSchedule(pool: Pool, id: string, schedule: Schedule): P
 	const spec = JSON.stringify(schedule);
 	// A changed schedule starts over from now; the same one keeps its due time.
 	await pool.query(
-		`INSERT INTO pw_schedules (id, spec, next_at) VALUES ($1, $2, $3)
-		 ON CONFLICT (id) DO UPDATE SET spec = $2, next_at = $3 WHERE pw_schedules.spec <> $2`,
+		`INSERT INTO ph_schedules (id, spec, next_at) VALUES ($1, $2, $3)
+		 ON CONFLICT (id) DO UPDATE SET spec = $2, next_at = $3 WHERE ph_schedules.spec <> $2`,
 		[id, spec, nextAfter(schedule, new Date())],
 	);
 }
 
 export async function removeSchedule(pool: Pool, id: string): Promise<void> {
-	await pool.query("DELETE FROM pw_schedules WHERE id = $1", [id]);
+	await pool.query("DELETE FROM ph_schedules WHERE id = $1", [id]);
 }
 
 /**
@@ -49,13 +49,13 @@ export async function removeSchedule(pool: Pool, id: string): Promise<void> {
  */
 export async function deliverDue(pool: Pool, limit = 50): Promise<number> {
 	// Most passes find nothing: look first without a transaction.
-	const any = await pool.query("SELECT 1 FROM pw_schedules WHERE next_at <= now() LIMIT 1");
+	const any = await pool.query("SELECT 1 FROM ph_schedules WHERE next_at <= now() LIMIT 1");
 	if (any.rowCount === 0) return 0;
 	const client = await pool.connect();
 	try {
 		await client.query("BEGIN");
 		const due = await client.query<{ id: string; spec: string; next_at: Date; now: Date }>(
-			`SELECT id, spec, next_at, now() AS now FROM pw_schedules WHERE next_at <= now()
+			`SELECT id, spec, next_at, now() AS now FROM ph_schedules WHERE next_at <= now()
 			 ORDER BY next_at LIMIT $1 FOR UPDATE SKIP LOCKED`,
 			[limit],
 		);
@@ -63,17 +63,17 @@ export async function deliverDue(pool: Pool, limit = 50): Promise<number> {
 			const schedule = JSON.parse(row.spec) as Schedule;
 			const run = row.next_at.toISOString();
 			const sessionId = schedule.sessionId ?? `${row.id}:${run}`;
-			await client.query("INSERT INTO pw_sessions (session_id, agent) VALUES ($1, $2) ON CONFLICT DO NOTHING", [
+			await client.query("INSERT INTO ph_sessions (session_id, agent) VALUES ($1, $2) ON CONFLICT DO NOTHING", [
 				sessionId,
 				schedule.agent,
 			]);
 			await client.query(
-				`INSERT INTO pw_calls (session_id, request_id, kind, input) VALUES ($1, $2, $3, $4)
+				`INSERT INTO ph_calls (session_id, request_id, kind, input) VALUES ($1, $2, $3, $4)
 				 ON CONFLICT (session_id, request_id) DO NOTHING`,
 				[sessionId, `schedule:${row.id}:${run}`, schedule.action ?? INPUT_KIND, schedule.action === undefined ? JSON.stringify(schedule.content) : schedule.content],
 			);
 			await client.query("SELECT pg_notify($1, $2)", [CALLS_CHANNEL, sessionId]);
-			await client.query("UPDATE pw_schedules SET next_at = $2 WHERE id = $1", [row.id, nextAfter(schedule, row.now)]);
+			await client.query("UPDATE ph_schedules SET next_at = $2 WHERE id = $1", [row.id, nextAfter(schedule, row.now)]);
 		}
 		await client.query("COMMIT");
 		return due.rows.length;

@@ -37,8 +37,8 @@ const fencedBy = async (work: Promise<unknown>) => {
 const claim = async (sessionId: string, owner: string) => {
 	const pool = await testPool();
 	const row = await pool.query<{ epoch: string }>(
-		`INSERT INTO pw_sessions (session_id, agent, owner, epoch) VALUES ($1, 'test', $2, 1)
-		 ON CONFLICT (session_id) DO UPDATE SET owner = $2, epoch = pw_sessions.epoch + 1 RETURNING epoch`,
+		`INSERT INTO ph_sessions (session_id, agent, owner, epoch) VALUES ($1, 'test', $2, 1)
+		 ON CONFLICT (session_id) DO UPDATE SET owner = $2, epoch = ph_sessions.epoch + 1 RETURNING epoch`,
 		[sessionId, owner],
 	);
 	return Number(row.rows[0]?.epoch);

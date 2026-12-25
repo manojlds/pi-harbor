@@ -98,11 +98,11 @@ partial answer every 100 ms, which is how finely a stream shows it (Durable's de
   passes its storage conformance suite. One writer at a time is enforced: a commit is refused if another process
   committed since, and by the epoch of the claim the storage was opened under. A refused commit throws
   `StorageFenced`, which fails that Harness.
-- **`src/harbor.ts`** `Harbor`: the API above. `send` and `call` store a row in `pw_calls` and announce it; `call`
+- **`src/harbor.ts`** `Harbor`: the API above. `send` and `call` store a row in `ph_calls` and announce it; `call`
   waits for the result's announcement.
 - **Effects** (`session.transact`, `PgStorage.transact`): the app's writes run in a transaction that is left
-  open; the Session commit that follows carries a `pw.effect` entry, and the storage writes that commit in the
-  same transaction and commits it. `pw_effects` remembers each key.
+  open; the Session commit that follows carries a `ph.effect` entry, and the storage writes that commit in the
+  same transaction and commits it. `ph_effects` remembers each key.
 - **`src/sandbox.ts`** `dockerSandboxes`: one Docker container per session, made at its first tool call and kept
   across turns and servers. Tools reach it through `@earendil-works/pi-env`'s daemon, started with `docker exec`,
   as a Pi Durable `ExecutionEnv`. `Sandboxes` is the interface another sandbox service would implement.
@@ -110,7 +110,7 @@ partial answer every 100 ms, which is how finely a stream shows it (Durable's de
   `Blobs` interface an object store would implement.
 - **`src/schedules.ts`**: due schedules are turned into inputs in one transaction with their rows locked, so each
   due time is delivered once whichever servers look.
-- **`src/host.ts`** `SessionHost`: one per server. Every `pollMs` it renews its claims in `pw_sessions`, claims
+- **`src/host.ts`** `SessionHost`: one per server. Every `pollMs` it renews its claims in `ph_sessions`, claims
   sessions of its agents that have work (a run, a due sleep, a call) and no live owner, runs the calls stored for
   the sessions it holds, and lets idle sessions go. A server that dies stops renewing; another claims its sessions
   after `leaseMs`. Actions run at least once.
@@ -118,7 +118,7 @@ partial answer every 100 ms, which is how finely a stream shows it (Durable's de
   is announced with `NOTIFY`; the feed reads a followed session's tables and sends a snapshot, then one event per
   commit that added entries, with the `pi.live` document (the answer being generated, the running tools) when it
   changed. It keeps nothing of the session but the seq its clients were told up to.
-- **`src/tasks.ts`**: tasks are rows of `pw_work`. Ending one and storing the call that wakes who waits (`pw.signal`)
+- **`src/tasks.ts`**: tasks are rows of `ph_work`. Ending one and storing the call that wakes who waits (`ph.signal`)
   are one statement; the server holding that session, or the next to claim it, delivers it to the sleeping tool call.
 - **`example/server.ts`**: an HTTP server on the API. **`example/agent.ts`**: the scripted model, a slow `wait`
   tool, and two actions.
@@ -326,7 +326,25 @@ await client.send(id, "And their prices");
   thinking and the model's error texts stay on the server. `show` changes or leaves out a message.
 - **Other sites** cannot act for a signed-in user: requests that change something must be JSON, and no CORS is answered.
   Limit how often a user may send in front of it: it does not.
-- `node example/chat.ts` is a small page with a sign-in, on http://127.0.0.1:4010.
+- `node example/chat.ts` is a page with a sign-in, on http://127.0.0.1:4010: chats, background work, questions, and what
+  each agent cost and how full its context is. It runs on a scripted model; `CHAT_MODEL` picks a real one.
+
+## Cost and context
+
+```ts
+const used = await harbor.sessions.get(id).usage();
+used.cost;            // US dollars: the session and every agent under it
+used.tokens;          // { input, output, cacheRead, cacheWrite, total }
+used.agents[0];       // the session itself: { sessionId, agent, label, model, context: { tokens, window }, cost, tokens, models, tools }
+used.agents.slice(1); // the agents under it, with their parent and status
+```
+
+- It is read from the tables: on any server, also one that runs none of these agents, and long after they ended.
+- **Cost** is what the provider said it billed, if it says so, otherwise the model's list price, and 0 for a model without
+  a price. A request counts once it has ended, also if it failed or was stopped. Deleting a session deletes its costs.
+- **Context** is what the latest answer left in it. After a compaction it is not known until the next answer.
+- `createChatEndpoint({ usage: true })` puts it in `state.usage` for the chat's user, updated as agents work. Off by
+  default: it shows users what you pay.
 
 ## Agents over MCP
 
@@ -389,7 +407,7 @@ What an app with its own tables needs to treat each of its threads as a session:
 an input sent with `send()` (or by a schedule) has ended: `{ status: "done", text }`, or
 `{ status: "unanswered", reason, detail }` for a failed model request, an abort or a turn limit (`maxTurns` on the
 definition). `entry` on an answered outcome is the answer as the transcript has it. It is for what the app must do when work stops without the agent saying so, and runs at least once: the
-input's row stays in `pw_calls` until it has returned, so a server that dies first leaves it to the next owner. A
+input's row stays in `ph_calls` until it has returned, so a server that dies first leaves it to the next owner. A
 transcript line of a failed model request ends in `[failed: <the provider's message>]`.
 
 ## Not covered
@@ -412,13 +430,13 @@ transcript line of a failed model request ends in `[failed: <the provider's mess
 - **Long asks** are waited for in the asking server's memory (the ask itself is stored): a rerun after a crash
   finds it by request ID, but the asking tool holds its turn meanwhile. `session.tasks.run` does not.
 - **Cron expressions** are parsed by `cron-parser`; only `everyMs` is tested.
-- **Old calls:** finished action calls stay in `pw_calls`; nothing removes them yet.
+- **Old calls:** finished action calls stay in `ph_calls`; nothing removes them yet.
 - Real model calls, auth, load, schema migrations, upgrades under running sessions.
 
 ## Keeping a database over time
 
 - **Schema.** `migrate()` (run by `harbor.start()`) brings a database to this code's schema: the steps are numbered
-  in `src/storage.ts`, each runs once, and `pw_schema` records how far a database is. A database made by newer code
+  in `src/storage.ts`, each runs once, and `ph_schema` records how far a database is. A database made by newer code
   is refused. A change to the tables is a new step; a shipped step is never edited.
 - **Deleting a session.** `harbor.sessions.delete(id)` removes its history, calls, effects, claim and schedules in
   one transaction, then its sandbox when the harbor was given `sandboxes`. A server running it is refused at its

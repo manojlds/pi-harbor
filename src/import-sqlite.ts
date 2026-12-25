@@ -21,13 +21,13 @@ type Row = Record<string, string | number | null>;
 
 /** Each table of a Pi Durable SQLite store, its columns, and the Postgres table and column types they go to. */
 const COPIES: readonly { from: string; to: string; columns: readonly [name: string, type: string][] }[] = [
-	{ from: "record_ids", to: "pw_record_ids", columns: [["id", "bigint"], ["record_type", "text"]] },
-	{ from: "conversations", to: "pw_conversations", columns: [["id", "bigint"], ["owner_conversation_id", "bigint"], ["owner_task_id", "bigint"], ["record", "text"]] },
-	{ from: "entries", to: "pw_entries", columns: [["id", "bigint"], ["conversation_id", "bigint"], ["head", "bigint"], ["commit_seq", "bigint"], ["record", "text"]] },
-	{ from: "tasks", to: "pw_tasks", columns: [["id", "bigint"], ["conversation_id", "bigint"], ["kind", "text"], ["status", "text"], ["abort_requested", "boolean"], ["background", "boolean"], ["record", "text"]] },
-	{ from: "submissions", to: "pw_submissions", columns: [["id", "bigint"], ["conversation_id", "bigint"], ["request_id", "text"], ["status", "text"], ["record", "text"]] },
-	{ from: "documents", to: "pw_documents", columns: [["id", "bigint"], ["kind", "text"], ["family", "smallint"], ["key_value", "text"], ["scope_kind", "text"], ["owner_id", "bigint"], ["created_at", "bigint"], ["retired_at", "bigint"], ["record", "text"]] },
-	{ from: "document_revisions", to: "pw_revisions", columns: [["document_id", "bigint"], ["seq", "bigint"], ["kind", "text"], ["version", "integer"], ["content", "text"]] },
+	{ from: "record_ids", to: "ph_record_ids", columns: [["id", "bigint"], ["record_type", "text"]] },
+	{ from: "conversations", to: "ph_conversations", columns: [["id", "bigint"], ["owner_conversation_id", "bigint"], ["owner_task_id", "bigint"], ["record", "text"]] },
+	{ from: "entries", to: "ph_entries", columns: [["id", "bigint"], ["conversation_id", "bigint"], ["head", "bigint"], ["commit_seq", "bigint"], ["record", "text"]] },
+	{ from: "tasks", to: "ph_tasks", columns: [["id", "bigint"], ["conversation_id", "bigint"], ["kind", "text"], ["status", "text"], ["abort_requested", "boolean"], ["background", "boolean"], ["record", "text"]] },
+	{ from: "submissions", to: "ph_submissions", columns: [["id", "bigint"], ["conversation_id", "bigint"], ["request_id", "text"], ["status", "text"], ["record", "text"]] },
+	{ from: "documents", to: "ph_documents", columns: [["id", "bigint"], ["kind", "text"], ["family", "smallint"], ["key_value", "text"], ["scope_kind", "text"], ["owner_id", "bigint"], ["created_at", "bigint"], ["retired_at", "bigint"], ["record", "text"]] },
+	{ from: "document_revisions", to: "ph_revisions", columns: [["document_id", "bigint"], ["seq", "bigint"], ["kind", "text"], ["version", "integer"], ["content", "text"]] },
 ];
 
 async function inTransaction<T>(pool: Pool, work: (client: PoolClient) => Promise<T>): Promise<T> {
@@ -62,7 +62,7 @@ export async function importSqlite(pool: Pool, sessionId: string, file: string, 
 		const counts: Record<string, number> = {};
 		await inTransaction(pool, async (client) => {
 			const taken = await client.query(
-				"INSERT INTO pw_meta (session_id, next_id, next_seq) VALUES ($1, $2, $3) ON CONFLICT (session_id) DO UPDATE SET next_id = $2, next_seq = $3 WHERE pw_meta.next_seq = 1 AND pw_meta.next_id = 2 RETURNING 1",
+				"INSERT INTO ph_meta (session_id, next_id, next_seq) VALUES ($1, $2, $3) ON CONFLICT (session_id) DO UPDATE SET next_id = $2, next_seq = $3 WHERE ph_meta.next_seq = 1 AND ph_meta.next_id = 2 RETURNING 1",
 				[sessionId, meta.next_id, meta.next_seq],
 			);
 			if (taken.rowCount === 0) throw new Error(`Session ${sessionId} already holds commits; import into an empty session`);
@@ -112,7 +112,7 @@ export async function importJournal(pool: Pool, sessionId: string): Promise<{ co
 	let last = 0;
 	try {
 		for (;;) {
-			const page = await pool.query<{ seq: string; writes: string }>("SELECT seq, writes FROM pw_journal WHERE session_id = $1 AND seq > $2 ORDER BY seq LIMIT $3", [sessionId, last, CHUNK]);
+			const page = await pool.query<{ seq: string; writes: string }>("SELECT seq, writes FROM ph_journal WHERE session_id = $1 AND seq > $2 ORDER BY seq LIMIT $3", [sessionId, last, CHUNK]);
 			if (page.rows.length === 0) break;
 			const result = await storage.commitAt(page.rows.map((row) => JSON.parse(row.writes) as StorageWrite[]), page.rows.map((row) => Number(row.seq)));
 			if (result.kind !== "stored") throw new Error(`Journal commit ${Number(page.rows[result.stored]?.seq)} of session ${sessionId} was refused`, { cause: result.refused });
@@ -200,8 +200,8 @@ const POINTS = 12;
  * revisions it is read at its first and last and at ones spread evenly between.
  */
 async function documentsOf(pool: Pool, sessionId: string) {
-	const documents = await pool.query<{ id: string }>("SELECT id FROM pw_documents WHERE session_id = $1 ORDER BY id", [sessionId]);
-	const revisions = await pool.query<{ document_id: string; seq: string }>("SELECT document_id, seq FROM pw_revisions WHERE session_id = $1 ORDER BY document_id, seq", [sessionId]);
+	const documents = await pool.query<{ id: string }>("SELECT id FROM ph_documents WHERE session_id = $1 ORDER BY id", [sessionId]);
+	const revisions = await pool.query<{ document_id: string; seq: string }>("SELECT document_id, seq FROM ph_revisions WHERE session_id = $1 ORDER BY document_id, seq", [sessionId]);
 	const seqs = new Map<number, number[]>();
 	for (const row of revisions.rows) {
 		const id = Number(row.document_id);
@@ -227,7 +227,7 @@ async function sameRevisions(pool: Pool, sessionId: string, file: string, prefix
 		let count = 0;
 		for (;;) {
 			const page = await pool.query<{ document_id: string; seq: string; kind: string; version: number; content: string }>(
-				"SELECT document_id, seq, kind, version, content FROM pw_revisions WHERE session_id = $1 AND (document_id, seq) > ($2, $3) ORDER BY document_id, seq LIMIT 2000",
+				"SELECT document_id, seq, kind, version, content FROM ph_revisions WHERE session_id = $1 AND (document_id, seq) > ($2, $3) ORDER BY document_id, seq LIMIT 2000",
 				[sessionId, after[0], after[1]],
 			);
 			for (const row of page.rows) {

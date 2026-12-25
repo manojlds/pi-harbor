@@ -21,7 +21,7 @@ export interface Blobs {
 }
 
 export const BLOBS_SCHEMA = `
-CREATE TABLE IF NOT EXISTS pw_blobs (
+CREATE TABLE IF NOT EXISTS ph_blobs (
 	key text PRIMARY KEY,
 	bytes bytea NOT NULL,
 	content_type text,
@@ -38,7 +38,7 @@ export function postgresBlobs(pool: Pool): Blobs {
 		async put(content, options = {}) {
 			const bytes = typeof content === "string" ? Buffer.from(content, "utf8") : Buffer.from(content);
 			const key = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
-			await pool.query("INSERT INTO pw_blobs (key, bytes, content_type) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", [
+			await pool.query("INSERT INTO ph_blobs (key, bytes, content_type) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", [
 				key,
 				bytes,
 				options.contentType ?? null,
@@ -47,17 +47,17 @@ export function postgresBlobs(pool: Pool): Blobs {
 		},
 		async get(key) {
 			const row = await pool.query<{ bytes: Buffer; content_type: string | null }>(
-				"SELECT bytes, content_type FROM pw_blobs WHERE key = $1",
+				"SELECT bytes, content_type FROM ph_blobs WHERE key = $1",
 				[key],
 			);
 			const blob = row.rows[0];
 			return blob === undefined ? undefined : { bytes: blob.bytes, contentType: blob.content_type ?? undefined };
 		},
 		async has(key) {
-			return ((await pool.query("SELECT 1 FROM pw_blobs WHERE key = $1", [key])).rowCount ?? 0) > 0;
+			return ((await pool.query("SELECT 1 FROM ph_blobs WHERE key = $1", [key])).rowCount ?? 0) > 0;
 		},
 		async delete(key) {
-			await pool.query("DELETE FROM pw_blobs WHERE key = $1", [key]);
+			await pool.query("DELETE FROM ph_blobs WHERE key = $1", [key]);
 		},
 	};
 }

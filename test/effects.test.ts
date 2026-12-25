@@ -145,8 +145,8 @@ describe("effects", () => {
 			Number(
 				(
 					await pool.query<{ epoch: string }>(
-						`INSERT INTO pw_sessions (session_id, agent, owner, epoch) VALUES ($1, 'test', $2, 1)
-						 ON CONFLICT (session_id) DO UPDATE SET owner = $2, epoch = pw_sessions.epoch + 1 RETURNING epoch`,
+						`INSERT INTO ph_sessions (session_id, agent, owner, epoch) VALUES ($1, 'test', $2, 1)
+						 ON CONFLICT (session_id) DO UPDATE SET owner = $2, epoch = ph_sessions.epoch + 1 RETURNING epoch`,
 						[sessionId, owner],
 					)
 				).rows[0]?.epoch,
@@ -174,7 +174,7 @@ describe("effects", () => {
 		);
 		expect(refused instanceof StorageFenced || (refused as { cause?: unknown })?.cause instanceof StorageFenced).toBe(true);
 		expect(await card(id)).toEqual({ status: "doing", moves: 1 });
-		const keys = await pool.query("SELECT key FROM pw_effects WHERE session_id = $1", [sessionId]);
+		const keys = await pool.query("SELECT key FROM ph_effects WHERE session_id = $1", [sessionId]);
 		expect(keys.rows).toEqual([{ key: "first" }]);
 
 		// The new owner's go through, the refused key included: it never landed.

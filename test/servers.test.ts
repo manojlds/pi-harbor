@@ -169,7 +169,7 @@ describe("two servers, one Postgres", () => {
 		expect(done.session?.owner?.startsWith(`${holder}:`)).toBe(true);
 
 		const pool = await testPool();
-		const left = await pool.query("SELECT 1 FROM pw_calls WHERE session_id = $1", [sessionId]);
+		const left = await pool.query("SELECT 1 FROM ph_calls WHERE session_id = $1", [sessionId]);
 		expect(left.rowCount).toBe(0);
 
 		// An action runs next to the Harness, on the holder, whoever is asked.

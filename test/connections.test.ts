@@ -37,8 +37,8 @@ it("a server lives on when Postgres drops its connections, idle and in use, and 
 			const outcome = await client.tasks.wait(id, { timeoutMs: 20_000 }).catch(async (error: unknown) => {
 				const tasks = await client.tasks.list({ under: id });
 				const about = [id, ...tasks.map((task) => task.id)];
-				const calls = await pool.query("SELECT session_id, request_id, kind, status FROM pw_calls WHERE session_id = ANY($1)", [about]);
-				const sessions = await pool.query("SELECT session_id, owner, active, wake_at, lease_until - now() AS lease FROM pw_sessions WHERE session_id = ANY($1)", [about]);
+				const calls = await pool.query("SELECT session_id, request_id, kind, status FROM ph_calls WHERE session_id = ANY($1)", [about]);
+				const sessions = await pool.query("SELECT session_id, owner, active, wake_at, lease_until - now() AS lease FROM ph_sessions WHERE session_id = ANY($1)", [about]);
 				throw new Error(`${String(error)}\n${JSON.stringify({ tasks, calls: calls.rows, sessions: sessions.rows }, null, 1)}\n${errors.join("").split("\n").filter((line) => about.some((each) => line.includes(each)) || !line.includes("session")).join("\n")}`);
 			});
 			expect(outcome.status).toBe("done");

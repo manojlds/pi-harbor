@@ -14,7 +14,7 @@ import { DATABASE_URL, newSessionId } from "./helpers.ts";
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 // An image this machine has; any with a shell does.
 const run = promisify(execFile);
-const sandboxes = dockerSandboxes({ image: process.env.PI_HARBOR_SANDBOX_IMAGE ?? "python:3.12-slim", prefix: "pw-test-" });
+const sandboxes = dockerSandboxes({ image: process.env.PI_HARBOR_SANDBOX_IMAGE ?? "python:3.12-slim", prefix: "ph-test-" });
 const harbors: Harbor[] = [];
 const sessions: string[] = [];
 
@@ -105,7 +105,7 @@ describe("sandbox", () => {
 		const session = await harbor.sessions.create("coder", { id: sessionId });
 		await session.send("sh echo kept > note.txt && echo done", { requestId: "r1" });
 		expect(await answer(harbor, sessionId, 1)).toBe("[idle] tool said: done");
-		const container = (await run("docker", ["ps", "-a", "--filter", `label=pw.session=${sessionId}`, "--format", "{{.Names}}"])).stdout.trim();
+		const container = (await run("docker", ["ps", "-a", "--filter", `label=ph.session=${sessionId}`, "--format", "{{.Names}}"])).stdout.trim();
 		const running = async () => (await run("docker", ["inspect", "-f", "{{.State.Running}}", container]).catch(() => ({ stdout: "absent" }))).stdout.trim();
 		expect(await running()).toBe("true");
 		for (const deadline = Date.now() + 20_000; (await running()) !== "false"; await sleep(200)) {

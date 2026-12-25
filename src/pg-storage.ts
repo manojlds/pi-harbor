@@ -34,6 +34,7 @@ import type {
 import { randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import { EFFECT_KIND, JOURNAL_CHANNEL, StorageFenced } from "./storage.ts";
+import { answeredBy } from "./usage.ts";
 
 // A Pi Durable Storage in Postgres tables: the records as rows, read with queries. It follows Pi Durable's own SQLite
 // storage (MIT, @earendil-works/pi-durable, storage/sqlite) table for table and check for check, with a session id on
@@ -164,7 +165,7 @@ class CommitState {
 		const recordIds = new Map<number, RecordTable>();
 		if (ids.size > 0) {
 			const found = await sql.query<{ id: string; record_type: RecordTable }>(
-				"SELECT id, record_type FROM pw_record_ids WHERE session_id = $1 AND id = ANY($2::bigint[])",
+				"SELECT id, record_type FROM ph_record_ids WHERE session_id = $1 AND id = ANY($2::bigint[])",
 				[session, [...ids]],
 			);
 			for (const row of found.rows) recordIds.set(Number(row.id), row.record_type);
@@ -172,7 +173,7 @@ class CommitState {
 		const documents = new Map<number, DocumentRecord>();
 		if (documentIds.size > 0) {
 			const found = await sql.query<{ record: string }>(
-				"SELECT record FROM pw_documents WHERE session_id = $1 AND id = ANY($2::bigint[])",
+				"SELECT record FROM ph_documents WHERE session_id = $1 AND id = ANY($2::bigint[])",
 				[session, [...documentIds]],
 			);
 			for (const row of found.rows) {
@@ -183,7 +184,7 @@ class CommitState {
 		const versions = new Map<number, number>();
 		if (deltaIds.size > 0) {
 			const found = await sql.query<{ document_id: string; version: number }>(
-				`SELECT DISTINCT ON (document_id) document_id, version FROM pw_revisions
+				`SELECT DISTINCT ON (document_id) document_id, version FROM ph_revisions
 				 WHERE session_id = $1 AND document_id = ANY($2::bigint[]) ORDER BY document_id, seq DESC`,
 				[session, [...deltaIds]],
 			);
@@ -196,7 +197,7 @@ class CommitState {
 			const found = await sql.query<{ id: string; kind: string; scope_kind: string; owner_id: string; family: number; key_value: string }>(
 				`SELECT d.id, d.kind, d.scope_kind, d.owner_id, d.family, d.key_value
 				 FROM unnest($2::text[], $3::text[], $4::bigint[], $5::smallint[], $6::text[]) AS a(kind, scope_kind, owner_id, family, key_value)
-				 JOIN pw_documents d ON d.session_id = $1 AND d.kind = a.kind AND d.scope_kind = a.scope_kind
+				 JOIN ph_documents d ON d.session_id = $1 AND d.kind = a.kind AND d.scope_kind = a.scope_kind
 					AND d.owner_id = a.owner_id AND d.family = a.family AND d.key_value = a.key_value
 				 WHERE d.retired_at IS NULL`,
 				[session, parts.map((p) => p.kind), parts.map((p) => p.scopeKind), parts.map((p) => p.ownerId), parts.map((p) => p.family), parts.map((p) => p.keyValue)],
@@ -322,14 +323,14 @@ class PendingWrites {
 	async flush(sql: Queryable, session: string): Promise<void> {
 		if (this.#recordIds.size > 0) {
 			await sql.query(
-				`INSERT INTO pw_record_ids (session_id, id, record_type) SELECT $1, * FROM unnest($2::bigint[], $3::text[]) ON CONFLICT DO NOTHING`,
+				`INSERT INTO ph_record_ids (session_id, id, record_type) SELECT $1, * FROM unnest($2::bigint[], $3::text[]) ON CONFLICT DO NOTHING`,
 				[session, [...this.#recordIds.keys()], [...this.#recordIds.values()]],
 			);
 		}
 		if (this.#conversations.length > 0) {
 			const rows = this.#conversations;
 			await sql.query(
-				`INSERT INTO pw_conversations (session_id, id, owner_conversation_id, owner_task_id, record)
+				`INSERT INTO ph_conversations (session_id, id, owner_conversation_id, owner_task_id, record)
 				 SELECT $1, * FROM unnest($2::bigint[], $3::bigint[], $4::bigint[], $5::text[])`,
 				[session, rows.map((r) => r.id), rows.map((r) => r.owner?.conversationId ?? null), rows.map((r) => r.owner?.taskId ?? null), rows.map((r) => JSON.stringify(r))],
 			);
@@ -337,7 +338,7 @@ class PendingWrites {
 		if (this.#entries.length > 0) {
 			const rows = this.#entries;
 			await sql.query(
-				`INSERT INTO pw_entries (session_id, id, conversation_id, head, commit_seq, record)
+				`INSERT INTO ph_entries (session_id, id, conversation_id, head, commit_seq, record)
 				 SELECT $1, * FROM unnest($2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[], $6::text[])`,
 				[session, rows.map((r) => r.entry.id), rows.map((r) => r.entry.conversationId), rows.map((r) => r.entry.head ?? null), rows.map((r) => r.seq), rows.map((r) => JSON.stringify(r.entry))],
 			);
@@ -345,7 +346,7 @@ class PendingWrites {
 		if (this.#tasks.size > 0) {
 			const rows = [...this.#tasks.values()];
 			await sql.query(
-				`INSERT INTO pw_tasks (session_id, id, conversation_id, kind, status, abort_requested, background, record)
+				`INSERT INTO ph_tasks (session_id, id, conversation_id, kind, status, abort_requested, background, record)
 				 SELECT $1, * FROM unnest($2::bigint[], $3::bigint[], $4::text[], $5::text[], $6::boolean[], $7::boolean[], $8::text[])
 				 ON CONFLICT (session_id, id) DO UPDATE SET conversation_id = excluded.conversation_id, kind = excluded.kind,
 					status = excluded.status, abort_requested = excluded.abort_requested, background = excluded.background, record = excluded.record`,
@@ -355,7 +356,7 @@ class PendingWrites {
 		if (this.#submissions.size > 0) {
 			const rows = [...this.#submissions.values()];
 			await sql.query(
-				`INSERT INTO pw_submissions (session_id, id, conversation_id, request_id, status, record)
+				`INSERT INTO ph_submissions (session_id, id, conversation_id, request_id, status, record)
 				 SELECT $1, * FROM unnest($2::bigint[], $3::bigint[], $4::text[], $5::text[], $6::text[])
 				 ON CONFLICT (session_id, id) DO UPDATE SET conversation_id = excluded.conversation_id,
 					request_id = excluded.request_id, status = excluded.status, record = excluded.record`,
@@ -366,19 +367,19 @@ class PendingWrites {
 			const rows = [...this.#documents.values()];
 			const parts = rows.map(addressParts);
 			await sql.query(
-				`INSERT INTO pw_documents (session_id, id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record)
+				`INSERT INTO ph_documents (session_id, id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record)
 				 SELECT $1, * FROM unnest($2::bigint[], $3::text[], $4::smallint[], $5::text[], $6::text[], $7::bigint[], $8::bigint[], $9::bigint[], $10::text[])
 				 ON CONFLICT (session_id, id) DO UPDATE SET retired_at = excluded.retired_at, record = excluded.record`,
 				[session, rows.map((r) => r.id), parts.map((p) => p.kind), parts.map((p) => p.family), parts.map((p) => p.keyValue), parts.map((p) => p.scopeKind), parts.map((p) => p.ownerId), rows.map((r) => r.createdAt), rows.map((r) => r.retiredAt ?? null), rows.map((r) => JSON.stringify(r))],
 			);
 		}
 		if (this.#cleared.size > 0) {
-			await sql.query("DELETE FROM pw_revisions WHERE session_id = $1 AND document_id = ANY($2::bigint[])", [session, [...this.#cleared]]);
+			await sql.query("DELETE FROM ph_revisions WHERE session_id = $1 AND document_id = ANY($2::bigint[])", [session, [...this.#cleared]]);
 		}
 		if (this.#revisions.size > 0) {
 			const rows = [...this.#revisions].flatMap(([id, revisions]) => revisions.map((revision) => ({ id, ...revision })));
 			await sql.query(
-				`INSERT INTO pw_revisions (session_id, document_id, seq, kind, version, content)
+				`INSERT INTO ph_revisions (session_id, document_id, seq, kind, version, content)
 				 SELECT $1, * FROM unnest($2::bigint[], $3::bigint[], $4::text[], $5::integer[], $6::text[])`,
 				[session, rows.map((r) => r.id), rows.map((r) => r.seq), rows.map((r) => r.kind), rows.map((r) => r.version), rows.map((r) => r.content)],
 			);
@@ -413,7 +414,7 @@ const page = <T extends { id: number }>(values: T[], limit: number, order: "asce
 
 /** Where `commitWith` marks a commit that carries attached SQL: a document, so the transcript shows nothing of it. */
 const AttachedDoc = defineDoc<{ ids: string[] }>({
-	kind: "pw.attached",
+	kind: "ph.attached",
 	version: 1,
 	scope: "conversation",
 	history: "latest",
@@ -454,16 +455,18 @@ type Effect = { readonly client: PoolClient; used: boolean };
 type Attached = { run(sql: PoolClient): Promise<void>; stored?(): void };
 
 export interface PgStorageOptions {
-	/** The claim on the session's `pw_sessions` row this storage is opened under: a commit is refused once it is taken again. */
+	/** The claim on the session's `ph_sessions` row this storage is opened under: a commit is refused once it is taken again. */
 	readonly epoch?: number;
+	/** Told of the model of each answer once it is stored. */
+	readonly onAnswer?: (provider: string, model: string) => void;
 }
 
 /**
  * One Pi Durable session in Postgres tables. Nothing is held in memory: every read is a query, and a commit is one
  * transaction that checks its batches against the stored state and writes them, a statement per table.
  *
- * One writer at a time, enforced twice. A commit locks the session's `pw_meta` row and is refused if another
- * process committed since this storage last did; with `epoch`, the claim on the session's `pw_sessions` row it was
+ * One writer at a time, enforced twice. A commit locks the session's `ph_meta` row and is refused if another
+ * process committed since this storage last did; with `epoch`, the claim on the session's `ph_sessions` row it was
  * opened under, it is also refused once someone claimed the session again, even before they wrote anything. Both
  * reject with `StorageFenced`, and the storage refuses everything from then on: open the session again to continue.
  */
@@ -491,7 +494,7 @@ export class PgStorage implements Storage {
 	/** Open `sessionId`; one nobody wrote yet opens empty. Claim the session first and pass the claim's `epoch`. */
 	static async open(pool: Pool, sessionId: string, options: PgStorageOptions = {}): Promise<PgStorage> {
 		const meta = await pool.query<{ next_id: string; next_seq: string }>(
-			`INSERT INTO pw_meta (session_id) VALUES ($1) ON CONFLICT (session_id) DO UPDATE SET session_id = excluded.session_id
+			`INSERT INTO ph_meta (session_id) VALUES ($1) ON CONFLICT (session_id) DO UPDATE SET session_id = excluded.session_id
 			 RETURNING next_id, next_seq`,
 			[sessionId],
 		);
@@ -501,7 +504,7 @@ export class PgStorage implements Storage {
 
 	/** Open `sessionId` to read it: nothing is written, not even for a session that does not exist, which reads as empty. */
 	static async view(pool: Pool, sessionId: string): Promise<PgStorage> {
-		const meta = await pool.query<{ next_id: string; next_seq: string }>("SELECT next_id, next_seq FROM pw_meta WHERE session_id = $1", [sessionId]);
+		const meta = await pool.query<{ next_id: string; next_seq: string }>("SELECT next_id, next_seq FROM ph_meta WHERE session_id = $1", [sessionId]);
 		const row = meta.rows[0];
 		return new PgStorage(pool, sessionId, {}, Number(row?.next_id ?? 2), Number(row?.next_seq ?? 1));
 	}
@@ -511,7 +514,7 @@ export class PgStorage implements Storage {
 		const client = await pool.connect();
 		try {
 			await client.query("BEGIN");
-			for (const table of ["pw_meta", "pw_record_ids", "pw_conversations", "pw_entries", "pw_tasks", "pw_submissions", "pw_documents", "pw_revisions"]) {
+			for (const table of ["ph_meta", "ph_record_ids", "ph_conversations", "ph_entries", "ph_tasks", "ph_submissions", "ph_documents", "ph_revisions"]) {
 				await client.query(`DELETE FROM ${table} WHERE session_id = $1`, [sessionId]);
 			}
 			await client.query("COMMIT");
@@ -525,7 +528,7 @@ export class PgStorage implements Storage {
 
 	/** Whether anything was ever committed to `sessionId`'s tables. */
 	static async holds(pool: Pool, sessionId: string): Promise<boolean> {
-		const meta = await pool.query("SELECT 1 FROM pw_meta WHERE session_id = $1 AND next_seq > 1", [sessionId]);
+		const meta = await pool.query("SELECT 1 FROM ph_meta WHERE session_id = $1 AND next_seq > 1", [sessionId]);
 		return meta.rowCount !== 0;
 	}
 
@@ -587,11 +590,11 @@ export class PgStorage implements Storage {
 			if (effect === undefined) await client.query("BEGIN");
 			else effect.used = true;
 			// The row lock orders this commit against every other writer of the session, and against a new claim.
-			const meta = await client.query<{ next_id: string; next_seq: string }>("SELECT next_id, next_seq FROM pw_meta WHERE session_id = $1 FOR UPDATE", [session]);
+			const meta = await client.query<{ next_id: string; next_seq: string }>("SELECT next_id, next_seq FROM ph_meta WHERE session_id = $1 FOR UPDATE", [session]);
 			// Deleted while this storage held it.
 			if (meta.rows[0] === undefined) throw new StorageFenced(session);
 			if (this.#options.epoch !== undefined) {
-				const held = await client.query("SELECT 1 FROM pw_sessions WHERE session_id = $1 AND epoch = $2 FOR SHARE", [session, this.#options.epoch]);
+				const held = await client.query("SELECT 1 FROM ph_sessions WHERE session_id = $1 AND epoch = $2 FOR SHARE", [session, this.#options.epoch]);
 				if (held.rowCount === 0) throw new StorageFenced(session);
 			}
 			let next = Number(meta.rows[0].next_seq);
@@ -633,7 +636,7 @@ export class PgStorage implements Storage {
 			await pending.flush(client, session);
 			for (const each of attached) await each.run(client as PoolClient);
 			if (seqs.length > 0) {
-				await client.query("UPDATE pw_meta SET next_id = $2, next_seq = $3 WHERE session_id = $1", [session, Math.max(Number(meta.rows[0].next_id), candidate), next]);
+				await client.query("UPDATE ph_meta SET next_id = $2, next_seq = $3 WHERE session_id = $1", [session, Math.max(Number(meta.rows[0].next_id), candidate), next]);
 				// What a `JournalFeed` on any server hears; delivered when the transaction commits.
 				await client.query("SELECT pg_notify($1, $2)", [JOURNAL_CHANNEL, `${session}:${seqs.at(-1)}`]);
 			}
@@ -650,6 +653,12 @@ export class PgStorage implements Storage {
 		if (seqs.length > 0) this.#lastSeq = seqs.at(-1) as number;
 		for (const each of attached) each.stored?.();
 		for (const [index, seq] of seqs.entries()) receive(index, seq as Seq);
+		if (this.#options.onAnswer !== undefined) {
+			for (const write of batches.slice(0, seqs.length).flat()) {
+				const by = write.type === "entry" ? answeredBy(write.value.model?.[0]) : undefined;
+				if (by !== undefined) this.#options.onAnswer(by.provider, by.model);
+			}
+		}
 		return (refusedSet ? { kind: "refused", stored: seqs.length, refused } : { kind: "stored", stored: seqs.length }) as CommitResult;
 	}
 
@@ -745,7 +754,7 @@ export class PgStorage implements Storage {
 		let finished = false;
 		try {
 			await client.query("BEGIN");
-			const fresh = await client.query("INSERT INTO pw_effects (session_id, key) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING 1", [this.sessionId, key]);
+			const fresh = await client.query("INSERT INTO ph_effects (session_id, key) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING 1", [this.sessionId, key]);
 			if (fresh.rowCount === 0) {
 				await client.query("ROLLBACK");
 				finished = true;
@@ -801,11 +810,11 @@ export class PgStorage implements Storage {
 	}
 
 	conversation(id: ConversationId, _context: Context): Promise<ConversationRecord | undefined> {
-		return this.#one("SELECT record FROM pw_conversations WHERE session_id = $1 AND id = $2", [this.sessionId, id]);
+		return this.#one("SELECT record FROM ph_conversations WHERE session_id = $1 AND id = $2", [this.sessionId, id]);
 	}
 
 	async scanConversations(query: ConversationQuery, limit: number, cursor: Cursor | undefined, _context: Context): Promise<Page<ConversationRecord, Cursor>> {
-		return this.#scan("pw_conversations", query, cursor, limit, [
+		return this.#scan("ph_conversations", query, cursor, limit, [
 			["owner_conversation_id = ?", query.ownerConversationId],
 			["owner_task_id = ?", query.ownerTaskId],
 		]);
@@ -820,7 +829,7 @@ export class PgStorage implements Storage {
 			conversation = await this.#conversation(idOrConversationId);
 			if (conversation === undefined) throw new StorageRequestError(`Unknown conversation: ${idOrConversationId}`);
 		}
-		const found = await this.#pool.query<{ record: string; commit_seq: string }>("SELECT record, commit_seq FROM pw_entries WHERE session_id = $1 AND id = $2", [this.sessionId, id]);
+		const found = await this.#pool.query<{ record: string; commit_seq: string }>("SELECT record, commit_seq FROM ph_entries WHERE session_id = $1 AND id = $2", [this.sessionId, id]);
 		const row = found.rows[0];
 		if (row === undefined) return undefined;
 		const entry = parse<EntryRecord>(row.record);
@@ -837,7 +846,7 @@ export class PgStorage implements Storage {
 	}
 
 	#conversation(id: number): Promise<ConversationRecord | undefined> {
-		return this.#one("SELECT record FROM pw_conversations WHERE session_id = $1 AND id = $2", [this.sessionId, id]);
+		return this.#one("SELECT record FROM ph_conversations WHERE session_id = $1 AND id = $2", [this.sessionId, id]);
 	}
 
 	async findLatestHeadMarker(conversationId: ConversationId, atOrBeforeEntryId: EntryId | undefined, _context: Context): Promise<(EntryRecord & { readonly head: EntryId }) | undefined> {
@@ -846,7 +855,7 @@ export class PgStorage implements Storage {
 		let upper: number | undefined = atOrBeforeEntryId;
 		for (;;) {
 			const row = await this.#one<EntryRecord & { readonly head: EntryId }>(
-				"SELECT record FROM pw_entries WHERE session_id = $1 AND conversation_id = $2 AND head IS NOT NULL AND id <= $3 ORDER BY id DESC LIMIT 1",
+				"SELECT record FROM ph_entries WHERE session_id = $1 AND conversation_id = $2 AND head IS NOT NULL AND id <= $3 ORDER BY id DESC LIMIT 1",
 				[this.sessionId, conversation.id, upper ?? MAX],
 			);
 			if (row !== undefined) return row;
@@ -863,7 +872,7 @@ export class PgStorage implements Storage {
 		if (conversation === undefined) throw new StorageRequestError(`Unknown conversation: ${query.conversationId}`);
 		const segment = (conversationId: number, lower: number | undefined, upper: number | undefined, direction: "ASC" | "DESC", count: number) =>
 			this.#many<EntryRecord>(
-				`SELECT record FROM pw_entries WHERE session_id = $1 AND conversation_id = $2 AND id >= $3 AND id <= $4 ORDER BY id ${direction} LIMIT $5`,
+				`SELECT record FROM ph_entries WHERE session_id = $1 AND conversation_id = $2 AND id >= $3 AND id <= $4 ORDER BY id ${direction} LIMIT $5`,
 				[this.sessionId, conversationId, lower ?? -1, upper ?? MAX, count],
 			);
 		const values: EntryRecord[] = [];
@@ -899,11 +908,11 @@ export class PgStorage implements Storage {
 	}
 
 	task(id: TaskId, _context: Context): Promise<StoredTask | undefined> {
-		return this.#one("SELECT record FROM pw_tasks WHERE session_id = $1 AND id = $2", [this.sessionId, id]);
+		return this.#one("SELECT record FROM ph_tasks WHERE session_id = $1 AND id = $2", [this.sessionId, id]);
 	}
 
 	async scanTasks(query: TaskQuery, limit: number, cursor: Cursor | undefined, _context: Context): Promise<Page<StoredTask, Cursor>> {
-		return this.#scan("pw_tasks", query, cursor, limit, [
+		return this.#scan("ph_tasks", query, cursor, limit, [
 			["conversation_id = ?", query.conversationId],
 			["kind = ?", query.kind],
 			["status = ?", query.status],
@@ -913,18 +922,18 @@ export class PgStorage implements Storage {
 	}
 
 	submission(id: SubmissionId, _context: Context): Promise<SubmissionRecord | undefined> {
-		return this.#one("SELECT record FROM pw_submissions WHERE session_id = $1 AND id = $2", [this.sessionId, id]);
+		return this.#one("SELECT record FROM ph_submissions WHERE session_id = $1 AND id = $2", [this.sessionId, id]);
 	}
 
 	async scanSubmissions(query: SubmissionQuery, limit: number, cursor: Cursor | undefined, _context: Context): Promise<Page<SubmissionRecord, Cursor>> {
-		return this.#scan("pw_submissions", query, cursor, limit, [
+		return this.#scan("ph_submissions", query, cursor, limit, [
 			["conversation_id = ?", query.conversationId],
 			["status = ?", query.status],
 		]);
 	}
 
 	submissionByRequest(conversationId: ConversationId, requestId: string, _context: Context): Promise<SubmissionRecord | undefined> {
-		return this.#one("SELECT record FROM pw_submissions WHERE session_id = $1 AND conversation_id = $2 AND request_id = $3 LIMIT 1", [this.sessionId, conversationId, requestId]);
+		return this.#one("SELECT record FROM ph_submissions WHERE session_id = $1 AND conversation_id = $2 AND request_id = $3 LIMIT 1", [this.sessionId, conversationId, requestId]);
 	}
 
 	findDocument(address: DocumentAddress, at: DocumentPoint, _context: Context): Promise<DocumentRecord | undefined> {
@@ -932,7 +941,7 @@ export class PgStorage implements Storage {
 		const values: unknown[] = [this.sessionId, parts.kind, parts.scopeKind, parts.ownerId, parts.family, parts.keyValue];
 		if (at !== "current") values.push(at);
 		return this.#one(
-			`SELECT record FROM pw_documents WHERE session_id = $1 AND kind = $2 AND scope_kind = $3 AND owner_id = $4 AND family = $5 AND key_value = $6
+			`SELECT record FROM ph_documents WHERE session_id = $1 AND kind = $2 AND scope_kind = $3 AND owner_id = $4 AND family = $5 AND key_value = $6
 			 AND ${at === "current" ? "retired_at IS NULL" : "created_at <= $7 AND (retired_at IS NULL OR retired_at > $7)"} ORDER BY created_at DESC LIMIT 1`,
 			values,
 		);
@@ -949,12 +958,12 @@ export class PgStorage implements Storage {
 		const found = await sql
 			.query<{ part: string; seq: string; kind: string | null; version: number; content: string }>(
 				`WITH base AS (
-					SELECT seq, version, content FROM pw_revisions
+					SELECT seq, version, content FROM ph_revisions
 					WHERE session_id = $1 AND document_id = $2 AND kind = 'base' AND seq <= $3 ORDER BY seq DESC LIMIT 1
 				)
-				SELECT 'a' AS part, 0::bigint AS seq, NULL::text AS kind, 0 AS version, record AS content FROM pw_documents WHERE session_id = $1 AND id = $2
+				SELECT 'a' AS part, 0::bigint AS seq, NULL::text AS kind, 0 AS version, record AS content FROM ph_documents WHERE session_id = $1 AND id = $2
 				UNION ALL SELECT 'b', seq, 'base', version, content FROM base
-				UNION ALL SELECT 'c', r.seq, r.kind, r.version, r.content FROM pw_revisions r, base
+				UNION ALL SELECT 'c', r.seq, r.kind, r.version, r.content FROM ph_revisions r, base
 					WHERE r.session_id = $1 AND r.document_id = $2 AND r.seq > base.seq AND r.seq <= $3
 				ORDER BY part, seq`,
 				[this.sessionId, id, upper],
@@ -995,7 +1004,7 @@ export class PgStorage implements Storage {
 			clauses.push(`created_at <= $${values.length}`, `(retired_at IS NULL OR retired_at > $${values.length})`);
 		}
 		values.push(limit + 1);
-		return page(await this.#many<DocumentRecord>(`SELECT record FROM pw_documents WHERE ${clauses.join(" AND ")} ORDER BY id LIMIT $${values.length}`, values), limit);
+		return page(await this.#many<DocumentRecord>(`SELECT record FROM ph_documents WHERE ${clauses.join(" AND ")} ORDER BY id LIMIT $${values.length}`, values), limit);
 	}
 
 	/** Closes this view of the session, after the commit in flight. The pool is the caller's. */

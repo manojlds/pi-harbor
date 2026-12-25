@@ -36,6 +36,31 @@ export interface ChatTask {
 	readonly ask?: { readonly question: string } | { readonly tool: string; readonly arguments: unknown; readonly reason?: string };
 }
 
+/** One agent's part of `usage`. */
+export interface ChatAgentUsage {
+	/** The chat's id for its own agent, otherwise the id of the task it was started with. */
+	readonly id: string;
+	/** The agent that started it. */
+	readonly parent?: string;
+	readonly label: string;
+	readonly status?: "queued" | "working" | "done" | "failed" | "cancelled";
+	/** `provider/model` of its latest answer. */
+	readonly model?: string;
+	/** How full its context is, and the most its model takes if known. */
+	readonly context?: { readonly tokens: number; readonly window?: number };
+	/** US dollars. */
+	readonly cost: number;
+	readonly tokens: { readonly input: number; readonly output: number; readonly cacheRead: number; readonly cacheWrite: number; readonly total: number };
+}
+
+/** What the chat spent, with every agent under it. */
+export interface ChatUsage extends Pick<ChatAgentUsage, "cost" | "tokens"> {
+	/** The chat's own agent first, then the latest started, at most 50 in all, oldest first. The totals count all. */
+	readonly agents: readonly ChatAgentUsage[];
+	/** How many more there are. */
+	readonly more: number;
+}
+
 export interface ChatState {
 	readonly id: string;
 	readonly title: string;
@@ -53,6 +78,8 @@ export interface ChatState {
 	readonly failure?: string;
 	/** What the agent and the agents under it started, newest first, at most 50. */
 	readonly tasks: readonly ChatTask[];
+	/** If the endpoint shows it: its `usage` option. */
+	readonly usage?: ChatUsage;
 }
 
 export interface ChatInfo {
@@ -78,13 +105,13 @@ export function patchOf(from: ChatState, to: ChatState): ChatPatch | undefined {
 		if (from.writing !== "" && to.writing.startsWith(from.writing)) patch.append = to.writing.slice(from.writing.length);
 		else patch.writing = to.writing;
 	}
-	for (const key of ["title", "agent", "queued", "running", "busy", "failure", "tasks"] as const) if (!same(from[key], to[key])) patch[key] = to[key] ?? null;
+	for (const key of ["title", "agent", "queued", "running", "busy", "failure", "tasks", "usage"] as const) if (!same(from[key], to[key])) patch[key] = to[key] ?? null;
 	return Object.keys(patch).length === 0 ? undefined : (patch as ChatPatch);
 }
 
 export function applyPatch(state: ChatState, { messages, append, ...rest }: ChatPatch): ChatState {
 	const next: Record<string, unknown> = { ...state, ...rest };
-	if (next.failure === null) delete next.failure;
+	for (const key of ["failure", "usage"]) if (next[key] === null) delete next[key];
 	if (append !== undefined) next.writing = state.writing + append;
 	if (messages !== undefined) {
 		const byId = new Map(state.messages.map((message) => [message.id, message]));

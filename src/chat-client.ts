@@ -1,6 +1,6 @@
-import { applyPatch, type ChatInfo, type ChatMessage, type ChatPatch, type ChatState, type ChatTask, type QueuedMessage } from "./chat-state.ts";
+import { applyPatch, type ChatAgentUsage, type ChatInfo, type ChatMessage, type ChatPatch, type ChatState, type ChatTask, type ChatUsage, type QueuedMessage } from "./chat-state.ts";
 
-export type { ChatInfo, ChatMessage, ChatState, ChatTask, QueuedMessage };
+export type { ChatAgentUsage, ChatInfo, ChatMessage, ChatState, ChatTask, ChatUsage, QueuedMessage };
 
 export interface ChatClientOptions {
 	/** Where the endpoint is, such as `/chats`. */

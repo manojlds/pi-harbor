@@ -38,6 +38,6 @@ it("sessions deleted while they and their agents are at work go without an error
 	expect(results.filter((result) => result.status === "rejected").map((result) => String((result as PromiseRejectedResult).reason))).toEqual([]);
 	await new Promise((resolve) => setTimeout(resolve, 1500));
 	expect(await deadlocks()).toBe(before);
-	const left = await pool.query("SELECT session_id FROM pw_sessions WHERE agent LIKE $1", [`${PREFIX}%`]);
+	const left = await pool.query("SELECT session_id FROM ph_sessions WHERE agent LIKE $1", [`${PREFIX}%`]);
 	expect(left.rowCount).toBe(0);
 });

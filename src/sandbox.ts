@@ -31,7 +31,7 @@ export interface DockerSandboxOptions {
 	readonly image?: string;
 	/** The folder tools work in. Default `/workspace`. */
 	readonly cwd?: string;
-	/** Starts each container's name, before a hash of the session id. Default `pw-`. */
+	/** Starts each container's name, before a hash of the session id. Default `ph-`. */
 	readonly prefix?: string;
 	/** The `docker` program. Default `docker`, which talks to the daemon `DOCKER_HOST` names. */
 	readonly docker?: string;
@@ -53,7 +53,7 @@ export function dockerSandboxes(options: DockerSandboxOptions = {}): Sandboxes {
 	const image = options.image ?? "debian:stable-slim";
 	const cwd = options.cwd ?? "/workspace";
 	const nameOf = (sessionId: string) =>
-		`${options.prefix ?? "pw-"}${createHash("sha256").update(sessionId).digest("hex").slice(0, 24)}`;
+		`${options.prefix ?? "ph-"}${createHash("sha256").update(sessionId).digest("hex").slice(0, 24)}`;
 
 	/** Make sure the session's container exists, runs, and holds the daemon. Safe from several servers at once. */
 	async function ensure(sessionId: string): Promise<string> {
@@ -64,7 +64,7 @@ export function dockerSandboxes(options: DockerSandboxOptions = {}): Sandboxes {
 		);
 		if (state === "absent") {
 			const made = await run(docker, [
-				"run", "-d", "--name", name, "--label", `pw.session=${sessionId}`, "-w", cwd,
+				"run", "-d", "--name", name, "--label", `ph.session=${sessionId}`, "-w", cwd,
 				...(options.runArgs ?? []), image, "sleep", "infinity",
 			]).then(
 				() => true,
@@ -99,7 +99,7 @@ export function dockerSandboxes(options: DockerSandboxOptions = {}): Sandboxes {
 				env: async () => {
 					ready ??= ensure(sessionId).then((name) => {
 						const connection = new Connection({ command: [docker, "exec", "-i", name, DAEMON] });
-						return { connection, env: new RemoteExecutionEnv({ connection, id: `pw:${sessionId}`, cwd }) };
+						return { connection, env: new RemoteExecutionEnv({ connection, id: `ph:${sessionId}`, cwd }) };
 					});
 					// A failed start is that call's error, and the next call tries again.
 					ready.catch(() => {

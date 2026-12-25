@@ -30,7 +30,7 @@ const send = async (content: string, agent = "lead") => {
 /** Nobody holds it, and nobody claims it again while it waits. */
 const letGo = async (id: string) => {
 	await until(`${id} let go`, async () => (await client.sessions.get(id).info())?.owner === undefined);
-	const epoch = async () => (await client.pool.query("SELECT epoch FROM pw_sessions WHERE session_id = $1", [id])).rows[0]?.epoch;
+	const epoch = async () => (await client.pool.query("SELECT epoch FROM ph_sessions WHERE session_id = $1", [id])).rows[0]?.epoch;
 	const before = await epoch();
 	await sleep(500);
 	expect(await epoch()).toBe(before);
@@ -162,9 +162,9 @@ describe("tasks on two servers", { timeout: 30_000 }, () => {
 		const question = await working(first, "question");
 		const dropped = await client.tasks.start({ agent, content: "never", session: first });
 		const last = await client.tasks.start({ agent, content: "recall", session: first });
-		await until("both queued", async () => (await client.pool.query("SELECT 1 FROM pw_submissions WHERE session_id = $1", [first])).rowCount === 3);
+		await until("both queued", async () => (await client.pool.query("SELECT 1 FROM ph_submissions WHERE session_id = $1", [first])).rowCount === 3);
 		await client.tasks.cancel(dropped);
-		await until("the cancel", async () => (await client.pool.query("SELECT 1 FROM pw_calls WHERE request_id = $1 AND status = 'done'", [`cancel:${dropped}`])).rowCount === 1);
+		await until("the cancel", async () => (await client.pool.query("SELECT 1 FROM ph_calls WHERE request_id = $1 AND status = 'done'", [`cancel:${dropped}`])).rowCount === 1);
 		await client.tasks.complete(question.id, "yes");
 		expect(await client.tasks.wait(first, { timeoutMs: 10_000 })).toEqual({ status: "done", text: "got: yes" });
 		expect(await client.tasks.wait(last, { timeoutMs: 10_000 })).toEqual({ status: "done", text: "you said: question go? | recall" });

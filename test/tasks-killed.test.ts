@@ -30,7 +30,7 @@ const send = async (content: string, agent = "lead") => {
 /** Nobody holds it, and nobody claims it again while it waits. */
 const letGo = async (id: string) => {
 	await until(`${id} let go`, async () => (await client.sessions.get(id).info())?.owner === undefined);
-	const epoch = async () => (await client.pool.query("SELECT epoch FROM pw_sessions WHERE session_id = $1", [id])).rows[0]?.epoch;
+	const epoch = async () => (await client.pool.query("SELECT epoch FROM ph_sessions WHERE session_id = $1", [id])).rows[0]?.epoch;
 	const before = await epoch();
 	await sleep(500);
 	expect(await epoch()).toBe(before);

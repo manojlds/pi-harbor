@@ -21,14 +21,14 @@ export class StorageFenced extends Error {
 }
 
 const SCHEMA = `
-CREATE TABLE IF NOT EXISTS pw_journal (
+CREATE TABLE IF NOT EXISTS ph_journal (
 	session_id text NOT NULL,
 	seq bigint NOT NULL,
 	writes text NOT NULL,
 	at timestamptz NOT NULL DEFAULT now(),
 	PRIMARY KEY (session_id, seq)
 );
-CREATE TABLE IF NOT EXISTS pw_sessions (
+CREATE TABLE IF NOT EXISTS ph_sessions (
 	session_id text PRIMARY KEY,
 	agent text NOT NULL,
 	owner text,
@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS pw_sessions (
 	active boolean NOT NULL DEFAULT false,
 	wake_at timestamptz
 );
-CREATE TABLE IF NOT EXISTS pw_calls (
+CREATE TABLE IF NOT EXISTS ph_calls (
 	id bigserial PRIMARY KEY,
 	session_id text NOT NULL,
 	request_id text NOT NULL,
@@ -47,23 +47,23 @@ CREATE TABLE IF NOT EXISTS pw_calls (
 	result text,
 	UNIQUE (session_id, request_id)
 );
-CREATE TABLE IF NOT EXISTS pw_effects (
+CREATE TABLE IF NOT EXISTS ph_effects (
 	session_id text NOT NULL,
 	key text NOT NULL,
 	at timestamptz NOT NULL DEFAULT now(),
 	PRIMARY KEY (session_id, key)
 );
-CREATE TABLE IF NOT EXISTS pw_schedules (
+CREATE TABLE IF NOT EXISTS ph_schedules (
 	id text PRIMARY KEY,
 	spec text NOT NULL,
 	next_at timestamptz NOT NULL
 );
-CREATE INDEX IF NOT EXISTS pw_schedules_due ON pw_schedules (next_at);
-CREATE INDEX IF NOT EXISTS pw_calls_pending ON pw_calls (session_id, id) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS ph_schedules_due ON ph_schedules (next_at);
+CREATE INDEX IF NOT EXISTS ph_calls_pending ON ph_calls (session_id, id) WHERE status = 'pending';
 `;
 
 /** The kind of the entry that ties a Session commit to an effect's transaction (`PgJournalStorage.transact`). */
-export const EFFECT_KIND = "pw.effect";
+export const EFFECT_KIND = "ph.effect";
 type Effect = { readonly client: PoolClient; committed: boolean };
 
 /**
@@ -74,12 +74,12 @@ type Effect = { readonly client: PoolClient; committed: boolean };
 const MIGRATIONS: readonly string[] = [
 	SCHEMA + BLOBS_SCHEMA + TABLES_SCHEMA,
 	// When a call was stored: what finished calls are removed by.
-	"ALTER TABLE pw_calls ADD COLUMN IF NOT EXISTS at timestamptz NOT NULL DEFAULT now()",
+	"ALTER TABLE ph_calls ADD COLUMN IF NOT EXISTS at timestamptz NOT NULL DEFAULT now()",
 	// What a feed reads after each commit: the entries and document changes since the last one it told of.
-	`CREATE INDEX IF NOT EXISTS pw_entries_commit ON pw_entries (session_id, commit_seq);
-	 CREATE INDEX IF NOT EXISTS pw_revisions_seq ON pw_revisions (session_id, seq);`,
+	`CREATE INDEX IF NOT EXISTS ph_entries_commit ON ph_entries (session_id, commit_seq);
+	 CREATE INDEX IF NOT EXISTS ph_revisions_seq ON ph_revisions (session_id, seq);`,
 	// Tasks a session waits for: another agent's work, an approval, or a job done elsewhere.
-	`CREATE TABLE IF NOT EXISTS pw_work (
+	`CREATE TABLE IF NOT EXISTS ph_work (
 		id text PRIMARY KEY,
 		session_id text,
 		kind text NOT NULL,
@@ -95,20 +95,20 @@ const MIGRATIONS: readonly string[] = [
 		at timestamptz NOT NULL DEFAULT now(),
 		settled_at timestamptz
 	 );
-	 CREATE INDEX IF NOT EXISTS pw_work_session ON pw_work (session_id);
-	 CREATE INDEX IF NOT EXISTS pw_work_working ON pw_work (kind, at) WHERE status = 'working';`,
+	 CREATE INDEX IF NOT EXISTS ph_work_session ON ph_work (session_id);
+	 CREATE INDEX IF NOT EXISTS ph_work_working ON ph_work (kind, at) WHERE status = 'working';`,
 	// Whose a task is, and what the app keeps with it.
-	"ALTER TABLE pw_work ADD COLUMN IF NOT EXISTS owner text, ADD COLUMN IF NOT EXISTS meta text",
+	"ALTER TABLE ph_work ADD COLUMN IF NOT EXISTS owner text, ADD COLUMN IF NOT EXISTS meta text",
 	// The session an agent's task runs in: one made for it, with its id, or an earlier task's that it follows up on.
-	`ALTER TABLE pw_work ADD COLUMN IF NOT EXISTS runs_in text;
-	 UPDATE pw_work SET runs_in = id WHERE agent IS NOT NULL AND runs_in IS NULL;
-	 CREATE INDEX IF NOT EXISTS pw_work_runs_in ON pw_work (runs_in);`,
+	`ALTER TABLE ph_work ADD COLUMN IF NOT EXISTS runs_in text;
+	 UPDATE ph_work SET runs_in = id WHERE agent IS NOT NULL AND runs_in IS NULL;
+	 CREATE INDEX IF NOT EXISTS ph_work_runs_in ON ph_work (runs_in);`,
 	// Tasks of which only so many run at once: the others are held until one ends.
-	`ALTER TABLE pw_work ADD COLUMN IF NOT EXISTS group_id text, ADD COLUMN IF NOT EXISTS at_once integer, ADD COLUMN IF NOT EXISTS held boolean NOT NULL DEFAULT false;
-	 CREATE INDEX IF NOT EXISTS pw_work_group ON pw_work (group_id) WHERE group_id IS NOT NULL;
-	 CREATE INDEX IF NOT EXISTS pw_work_held ON pw_work (group_id) WHERE held AND status = 'working';`,
+	`ALTER TABLE ph_work ADD COLUMN IF NOT EXISTS group_id text, ADD COLUMN IF NOT EXISTS at_once integer, ADD COLUMN IF NOT EXISTS held boolean NOT NULL DEFAULT false;
+	 CREATE INDEX IF NOT EXISTS ph_work_group ON ph_work (group_id) WHERE group_id IS NOT NULL;
+	 CREATE INDEX IF NOT EXISTS ph_work_held ON ph_work (group_id) WHERE held AND status = 'working';`,
 	// The sessions people chat with through the chat endpoint: whose each is, and what its list shows.
-	`CREATE TABLE IF NOT EXISTS pw_chats (
+	`CREATE TABLE IF NOT EXISTS ph_chats (
 		session_id text PRIMARY KEY,
 		owner text NOT NULL,
 		agent text NOT NULL,
@@ -116,8 +116,47 @@ const MIGRATIONS: readonly string[] = [
 		created_at timestamptz NOT NULL DEFAULT now(),
 		updated_at timestamptz NOT NULL DEFAULT now()
 	 );
-	 CREATE INDEX IF NOT EXISTS pw_chats_owner ON pw_chats (owner, updated_at DESC, session_id DESC);`,
+	 CREATE INDEX IF NOT EXISTS ph_chats_owner ON ph_chats (owner, updated_at DESC, session_id DESC);`,
+	// How much context each model takes, for servers that show it and do not run its agents.
+	`CREATE TABLE IF NOT EXISTS ph_models (
+		provider text NOT NULL,
+		model text NOT NULL,
+		context_window bigint NOT NULL,
+		PRIMARY KEY (provider, model)
+	 );`,
 ];
+
+/** The tables of pi-harbor up to 0.6, which were named after what it was called before: pi-world. */
+const PW_TABLES = ["journal", "sessions", "calls", "effects", "schedules", "blobs", "meta", "record_ids", "conversations", "entries", "tasks", "submissions", "documents", "revisions", "work", "chats", "schema"];
+/** Where the names pi-harbor gives things are inside stored JSON. */
+const PW_JSON = [["entries", "record"], ["tasks", "record"], ["submissions", "record"], ["documents", "record"], ["revisions", "content"], ["calls", "input"], ["calls", "result"]] as const;
+
+/**
+ * Give a database made by pi-harbor up to 0.6 the names it has since: `ph_` for `pw_`, and `ph.` for `pw.` in what is
+ * stored, so that work under way goes on. What is left of the old names is a `pw_schema` that the old code refuses:
+ * otherwise an old server would make itself new, empty tables beside these.
+ */
+async function renameFromPw(client: PoolClient): Promise<void> {
+	const found = await client.query<{ old: boolean }>("SELECT to_regclass('pw_sessions') IS NOT NULL AND to_regclass('ph_sessions') IS NULL AS old");
+	if (found.rows[0]?.old !== true) return;
+	for (const table of PW_TABLES) await client.query(`ALTER TABLE IF EXISTS pw_${table} RENAME TO ph_${table}`);
+	const indexes = await client.query<{ name: string }>(
+		`SELECT c.relname AS name FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname LIKE 'pw\\_%' AND i.indrelid IN (SELECT to_regclass(name) FROM unnest($1::text[]) name)`,
+		[PW_TABLES.map((table) => `ph_${table}`)],
+	);
+	for (const { name } of indexes.rows) await client.query(`ALTER INDEX "${name}" RENAME TO "ph_${name.slice(3)}"`);
+	await client.query("ALTER SEQUENCE IF EXISTS pw_calls_id_seq RENAME TO ph_calls_id_seq");
+	await client.query("UPDATE ph_calls SET kind = 'ph.' || substr(kind, 4) WHERE kind LIKE 'pw.%'");
+	await client.query("DO $$ BEGIN IF to_regclass('ph_documents') IS NOT NULL THEN UPDATE ph_documents SET kind = 'ph.' || substr(kind, 4) WHERE kind LIKE 'pw.%'; END IF; END $$");
+	// The start of a JSON string: a quote inside a text is escaped, so nothing anyone wrote is touched.
+	for (const [table, column] of PW_JSON) {
+		const there = await client.query<{ there: boolean }>("SELECT to_regclass($1) IS NOT NULL AS there", [`ph_${table}`]);
+		if (there.rows[0]?.there) await client.query(`UPDATE ph_${table} SET ${column} = regexp_replace(${column}, '(?<!\\\\)"pw([.](effect|input|ask|abort|signal|task|task-settled|script|attached|until)|-approvals)', '"ph\\1', 'g') WHERE ${column} ~ '"pw[.-]'`);
+	}
+	await client.query("CREATE TABLE pw_schema (singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton), version integer NOT NULL)");
+	await client.query("INSERT INTO pw_schema (version) VALUES (1000000)");
+	await client.query("COMMENT ON TABLE pw_schema IS 'Left so that pi-harbor 0.6 and older refuse this database, whose tables are now ph_*. Drop it once no such server is left.'");
+}
 
 /** The schema version this code reads and writes: the number of steps in its history. */
 export const SCHEMA_VERSION = MIGRATIONS.length;
@@ -132,13 +171,14 @@ export async function migrate(pool: Pool): Promise<void> {
 	try {
 		await client.query("BEGIN");
 		await client.query("SELECT pg_advisory_xact_lock(7274001)");
-		await client.query("CREATE TABLE IF NOT EXISTS pw_schema (singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton), version integer NOT NULL)");
-		await client.query("INSERT INTO pw_schema (version) VALUES (0) ON CONFLICT DO NOTHING");
-		const stored = await client.query<{ version: number }>("SELECT version FROM pw_schema");
+		await renameFromPw(client);
+		await client.query("CREATE TABLE IF NOT EXISTS ph_schema (singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton), version integer NOT NULL)");
+		await client.query("INSERT INTO ph_schema (version) VALUES (0) ON CONFLICT DO NOTHING");
+		const stored = await client.query<{ version: number }>("SELECT version FROM ph_schema");
 		const version = (stored.rows[0] as { version: number }).version;
 		if (version > SCHEMA_VERSION) throw new Error(`The database is at pi-harbor schema ${version}; this code knows up to ${SCHEMA_VERSION}. Run a newer pi-harbor.`);
 		for (let step = version; step < SCHEMA_VERSION; step++) await client.query(MIGRATIONS[step] as string);
-		if (version < SCHEMA_VERSION) await client.query("UPDATE pw_schema SET version = $1", [SCHEMA_VERSION]);
+		if (version < SCHEMA_VERSION) await client.query("UPDATE ph_schema SET version = $1", [SCHEMA_VERSION]);
 		await client.query("COMMIT");
 	} catch (error) {
 		await client.query("ROLLBACK").catch(() => {});
@@ -149,7 +189,7 @@ export async function migrate(pool: Pool): Promise<void> {
 }
 
 /** Every table that holds rows of one session, by `session_id`. */
-const SESSION_TABLES = ["pw_meta", "pw_record_ids", "pw_conversations", "pw_entries", "pw_tasks", "pw_submissions", "pw_documents", "pw_revisions", "pw_journal", "pw_calls", "pw_effects", "pw_work", "pw_chats"];
+const SESSION_TABLES = ["ph_meta", "ph_record_ids", "ph_conversations", "ph_entries", "ph_tasks", "ph_submissions", "ph_documents", "ph_revisions", "ph_journal", "ph_calls", "ph_effects", "ph_work", "ph_chats"];
 
 /**
  * Remove a session for good: its history, its calls and effects, its claim, the schedules that send to it, and the
@@ -182,23 +222,23 @@ async function deleteTreeOnce(pool: Pool, sessionId: string): Promise<{ found: b
 		for (let next = [sessionId]; next.length > 0; ) {
 			// In the order a commit locks them, or the two could wait for each other. A commit in flight either landed
 			// before this or finds no session.
-			await client.query("SELECT 1 FROM pw_meta WHERE session_id = ANY($1) ORDER BY session_id FOR UPDATE", [next]);
-			await client.query("SELECT 1 FROM pw_sessions WHERE session_id = ANY($1) ORDER BY session_id FOR UPDATE", [next]);
+			await client.query("SELECT 1 FROM ph_meta WHERE session_id = ANY($1) ORDER BY session_id FOR UPDATE", [next]);
+			await client.query("SELECT 1 FROM ph_sessions WHERE session_id = ANY($1) ORDER BY session_id FOR UPDATE", [next]);
 			sessions.push(...next);
-			const started = await client.query<{ id: string }>("SELECT id FROM pw_work WHERE session_id = ANY($1) AND runs_in = id AND NOT id = ANY($2)", [next, sessions]);
+			const started = await client.query<{ id: string }>("SELECT id FROM ph_work WHERE session_id = ANY($1) AND runs_in = id AND NOT id = ANY($2)", [next, sessions]);
 			next = started.rows.map((row) => row.id);
 		}
-		const claim = await client.query("DELETE FROM pw_sessions WHERE session_id = ANY($1)", [sessions]);
+		const claim = await client.query("DELETE FROM ph_sessions WHERE session_id = ANY($1)", [sessions]);
 		let found = claim.rowCount !== 0;
-		const running = await client.query<{ id: string }>("SELECT id FROM pw_work WHERE runs_in = ANY($1) AND status = 'working'", [sessions]);
+		const running = await client.query<{ id: string }>("SELECT id FROM ph_work WHERE runs_in = ANY($1) AND status = 'working'", [sessions]);
 		for (const { id } of running.rows) await settleTask(client, id, { status: "failed", reason: "deleted" });
 		for (const table of SESSION_TABLES) {
 			const removed = await client.query(`DELETE FROM ${table} WHERE session_id = ANY($1)`, [sessions]);
 			found ||= removed.rowCount !== 0;
 		}
 		// The tasks that ran in them, unless they belong to a session that started them.
-		await client.query("DELETE FROM pw_work WHERE runs_in = ANY($1) AND session_id IS NULL", [sessions]);
-		await client.query("DELETE FROM pw_schedules WHERE spec::jsonb ->> 'sessionId' = ANY($1)", [sessions]);
+		await client.query("DELETE FROM ph_work WHERE runs_in = ANY($1) AND session_id IS NULL", [sessions]);
+		await client.query("DELETE FROM ph_schedules WHERE spec::jsonb ->> 'sessionId' = ANY($1)", [sessions]);
 		await client.query("COMMIT");
 		return { found, sessions };
 	} catch (error) {
@@ -214,8 +254,8 @@ async function deleteTreeOnce(pool: Pool, sessionId: string): Promise<{ found: b
  * a tool call that is run again after a crash from applying its effect twice. Returns how many rows went.
  */
 export async function prune(pool: Pool, keepMs: number): Promise<number> {
-	const calls = await pool.query("DELETE FROM pw_calls WHERE status IN ('done', 'failed') AND at < now() - $1 * interval '1 millisecond'", [keepMs]);
-	const effects = await pool.query("DELETE FROM pw_effects WHERE at < now() - $1 * interval '1 millisecond'", [keepMs]);
+	const calls = await pool.query("DELETE FROM ph_calls WHERE status IN ('done', 'failed') AND at < now() - $1 * interval '1 millisecond'", [keepMs]);
+	const effects = await pool.query("DELETE FROM ph_effects WHERE at < now() - $1 * interval '1 millisecond'", [keepMs]);
 	return (calls.rowCount ?? 0) + (effects.rowCount ?? 0);
 }
 
@@ -226,8 +266,8 @@ export async function prune(pool: Pool, keepMs: number): Promise<number> {
  */
 export async function claimSession(pool: Pool, sessionId: string, agent: string, owner: string): Promise<number> {
 	const claimed = await pool.query<{ epoch: string }>(
-		`INSERT INTO pw_sessions (session_id, agent, owner, epoch) VALUES ($1, $2, $3, 1)
-		 ON CONFLICT (session_id) DO UPDATE SET owner = $3, epoch = pw_sessions.epoch + 1, lease_until = NULL RETURNING epoch`,
+		`INSERT INTO ph_sessions (session_id, agent, owner, epoch) VALUES ($1, $2, $3, 1)
+		 ON CONFLICT (session_id) DO UPDATE SET owner = $3, epoch = ph_sessions.epoch + 1, lease_until = NULL RETURNING epoch`,
 		[sessionId, agent, owner],
 	);
 	return Number((claimed.rows[0] as { epoch: string }).epoch);
@@ -237,19 +277,19 @@ const REPLAY_PAGE = 500;
 const UNIQUE_VIOLATION = "23505";
 const DEADLOCK = "40P01";
 /** The channel a commit is announced on, as `<session id>:<newest seq>`: what `JournalFeed` listens to. */
-export const JOURNAL_CHANNEL = "pw_journal";
+export const JOURNAL_CHANNEL = "ph_journal";
 const ROWS = "SELECT $1, u.seq, u.writes FROM unnest($2::bigint[], $3::text[]) AS u(seq, writes)";
 const STORED = `SELECT count(*)::int AS stored, pg_notify('${JOURNAL_CHANNEL}', $1::text || ':' || coalesce(max(seq), 0)) FROM ins`;
 const INSERT = `
-WITH ins AS (INSERT INTO pw_journal (session_id, seq, writes) ${ROWS} RETURNING seq)
+WITH ins AS (INSERT INTO ph_journal (session_id, seq, writes) ${ROWS} RETURNING seq)
 ${STORED}`;
 /**
  * The same, only while the claim stands. The row lock orders it against a new claim: either this commit lands first
  * and the claimant's replay reads it, or the claim does and nothing is inserted.
  */
 const INSERT_HELD = `
-WITH held AS (SELECT 1 FROM pw_sessions WHERE session_id = $1 AND epoch = $4 FOR SHARE),
-ins AS (INSERT INTO pw_journal (session_id, seq, writes) ${ROWS} WHERE EXISTS (SELECT 1 FROM held) RETURNING seq)
+WITH held AS (SELECT 1 FROM ph_sessions WHERE session_id = $1 AND epoch = $4 FOR SHARE),
+ins AS (INSERT INTO ph_journal (session_id, seq, writes) ${ROWS} WHERE EXISTS (SELECT 1 FROM held) RETURNING seq)
 ${STORED}`;
 
 /**
@@ -264,7 +304,7 @@ ${STORED}`;
  * write, so nothing is visible before it is durable.
  *
  * One writer at a time, enforced twice. The primary key refuses a process that commits at a seq another process
- * already wrote. With `epoch`, the claim on the session's `pw_sessions` row this storage was opened under, a commit is
+ * already wrote. With `epoch`, the claim on the session's `ph_sessions` row this storage was opened under, a commit is
  * also refused once someone claimed the session again, even before they wrote anything. Both reject with
  * `StorageFenced`.
  */
@@ -297,7 +337,7 @@ export class PgJournalStorage implements Storage {
 		let last = 0;
 		for (;;) {
 			const page = await pool.query<{ seq: string; writes: string }>(
-				"SELECT seq, writes FROM pw_journal WHERE session_id = $1 AND seq > $2 ORDER BY seq LIMIT $3",
+				"SELECT seq, writes FROM ph_journal WHERE session_id = $1 AND seq > $2 ORDER BY seq LIMIT $3",
 				[sessionId, last, REPLAY_PAGE],
 			);
 			for (const row of page.rows) {
@@ -405,7 +445,7 @@ export class PgJournalStorage implements Storage {
 		try {
 			await client.query("BEGIN");
 			const fresh = await client.query(
-				"INSERT INTO pw_effects (session_id, key) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING 1",
+				"INSERT INTO ph_effects (session_id, key) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING 1",
 				[this.sessionId, key],
 			);
 			if (fresh.rowCount === 0) {

@@ -83,7 +83,7 @@ const answers = await Promise.all(
 const took = Date.now() - began;
 going = false;
 await Promise.all([churn, chatting]);
-const ran = await client.pool.query<{ rows: string; steps: string }>("SELECT count(*) AS rows, count(DISTINCT d.text) AS steps FROM test_danger d JOIN pw_sessions s USING (session_id) WHERE s.agent = $1", [`${PREFIX}lead`]);
+const ran = await client.pool.query<{ rows: string; steps: string }>("SELECT count(*) AS rows, count(DISTINCT d.text) AS steps FROM test_danger d JOIN ph_sessions s USING (session_id) WHERE s.agent = $1", [`${PREFIX}lead`]);
 times.sort((a, b) => a - b);
 const at = (share: number) => times[Math.min(times.length - 1, Math.floor(times.length * share))];
 console.log(JSON.stringify({ minutes: +(took / 60_000).toFixed(1), agents: chats.length, stepsEach: steps, answers, stepsWanted: steps * chats.length, stepsDone: Number(ran.rows[0]?.steps), callsEnded: Number(ran.rows[0]?.rows), drained, killed, chat: { asked: times.length, medianMs: at(0.5), p95Ms: at(0.95), maxMs: times.at(-1) } }, null, 1));

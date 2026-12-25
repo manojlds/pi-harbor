@@ -33,6 +33,8 @@ const stop = async (server: Harbor, options?: { drainMs?: number }) => {
 	up.delete(server);
 	await server.stop(options);
 };
+/** Wait until `calls` tool calls of a session are being worked on. */
+const inTool = (id: string, calls = 1) => until("the tool call", async () => Number((await (await testPool()).query("SELECT count(*) FROM ph_tasks WHERE session_id = $1 AND kind = 'pi.tool' AND status = 'running'", [id])).rows[0].count) >= calls);
 const begin = async (agent: string, content: string) => {
 	const session = await client.sessions.create(agent, { id: newSessionId() });
 	return { session, answer: session.ask(content, { timeoutMs: 40_000 }) };
@@ -60,7 +62,7 @@ describe("a server with maxSessions", { timeout: 60_000 }, () => {
 		expect(await client.sessions.load().then((all) => all.filter((load) => load.agent === `${prefix}worker`))).toMatchObject([{ waiting: 7, running: 0 }]);
 		let most = 0;
 		// Not the order they were asked in: those requests race to the database.
-		const stored = (await client.pool.query<{ session_id: string }>("SELECT session_id FROM pw_calls WHERE session_id = ANY($1) ORDER BY pw_calls.id", [started.map(({ session }) => session.id)])).rows.map((row) => row.session_id);
+		const stored = (await client.pool.query<{ session_id: string }>("SELECT session_id FROM ph_calls WHERE session_id = ANY($1) ORDER BY ph_calls.id", [started.map(({ session }) => session.id)])).rows.map((row) => row.session_id);
 		expect(stored).toHaveLength(7);
 		const taken: number[] = [];
 		await boot("cap", prefix, {
@@ -75,7 +77,7 @@ describe("a server with maxSessions", { timeout: 60_000 }, () => {
 			over = true;
 		});
 		while (!over) {
-			const held = await client.pool.query("SELECT 1 FROM pw_sessions WHERE agent = $1 AND owner IS NOT NULL", [`${prefix}worker`]);
+			const held = await client.pool.query("SELECT 1 FROM ph_sessions WHERE agent = $1 AND owner IS NOT NULL", [`${prefix}worker`]);
 			most = Math.max(most, held.rows.length);
 			await sleep(15);
 		}
@@ -108,7 +110,7 @@ describe("a server that is stopped", { timeout: 60_000 }, () => {
 		await stop(a, drainMs === undefined ? undefined : { drainMs });
 		return { id: session.id, outcome: JSON.stringify(await answer), took: Date.now() - at, owner: await ownerOf(session.id) };
 	};
-	const started = async () => void (await sleep(500));
+	const started = (id: string) => inTool(id);
 
 	it("cuts a tool call off without drainMs", async () => {
 		const { outcome } = await handOver("cut", "slow 1500", undefined, started);
@@ -123,7 +125,7 @@ describe("a server that is stopped", { timeout: 60_000 }, () => {
 	});
 
 	it("lets all calls of a turn end", async () => {
-		const { id, outcome } = await handOver("turn", "slow 700; slow 1500 b; slow 900 c", 20_000, started);
+		const { id, outcome } = await handOver("turn", "slow 700; slow 1500 b; slow 900 c", 20_000, (id) => inTool(id, 3));
 		expect(outcome).toContain("got: slept 700 + slept 1500 b + slept 900 c");
 		expect((await finished(id)).sort()).toEqual(["1500 b", "700", "900 c"]);
 	});
@@ -139,8 +141,7 @@ describe("a server that is stopped", { timeout: 60_000 }, () => {
 		const prefix = `${RUN}late-`;
 		const a = await boot("a", prefix);
 		const [hanging, aborted] = await Promise.all([begin(`${prefix}lead`, "hang"), begin(`${prefix}lead`, "hang")]);
-		await until("both held", async () => (await ownerOf(hanging.session.id)) === "a" && (await ownerOf(aborted.session.id)) === "a");
-		await sleep(300);
+		await Promise.all([inTool(hanging.session.id), inTool(aborted.session.id)]);
 		const at = Date.now();
 		const stopping = stop(a, { drainMs: 2000 });
 		await aborted.session.abort();
@@ -157,8 +158,7 @@ describe("a server that is stopped", { timeout: 60_000 }, () => {
 		const prefix = `${RUN}lease-`;
 		const a = await boot("a", prefix, { leaseMs: 600 });
 		const { session, answer } = await begin(`${prefix}worker`, "slow 3000");
-		await until("held", async () => (await ownerOf(session.id)) === "a");
-		await sleep(300);
+		await inTool(session.id);
 		await boot("b", prefix, { leaseMs: 600 });
 		await stop(a, { drainMs: 20_000 });
 		expect(JSON.stringify(await answer)).toContain("got: slept 3000");
@@ -192,7 +192,7 @@ describe("chat servers and task servers", { timeout: 60_000 }, () => {
 		let watching = true;
 		const watch = (async () => {
 			while (watching) {
-				const rows = await client.pool.query<{ agent: string; owner: string }>("SELECT agent, split_part(owner, ':', 1) AS owner FROM pw_sessions WHERE agent LIKE $1 AND owner IS NOT NULL", [`${PREFIX}%`]);
+				const rows = await client.pool.query<{ agent: string; owner: string }>("SELECT agent, split_part(owner, ':', 1) AS owner FROM ph_sessions WHERE agent LIKE $1 AND owner IS NOT NULL", [`${PREFIX}%`]);
 				for (const { agent, owner } of rows.rows) owners.set(agent, (owners.get(agent) ?? new Set()).add(owner));
 				await sleep(20);
 			}
@@ -219,7 +219,7 @@ describe("chat servers and task servers", { timeout: 60_000 }, () => {
 		expect([...(owners.get(`${PREFIX}chat`) ?? [])]).toEqual(["chat1"]);
 		for (const agent of ["lead", "worker"]) expect([...(owners.get(`${PREFIX}${agent}`) ?? [])].filter((owner) => !owner.startsWith("task"))).toEqual([]);
 		// Redeploying cut nothing off: every call ran once.
-		const ran = await client.pool.query<{ text: string }>("SELECT d.text FROM test_danger d JOIN pw_sessions s USING (session_id) WHERE s.agent = $1", [`${PREFIX}worker`]);
+		const ran = await client.pool.query<{ text: string }>("SELECT d.text FROM test_danger d JOIN ph_sessions s USING (session_id) WHERE s.agent = $1", [`${PREFIX}worker`]);
 		expect(ran.rows).toHaveLength(10);
 	});
 });

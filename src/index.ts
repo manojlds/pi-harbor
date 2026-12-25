@@ -25,3 +25,4 @@ export {
 	type Waiter,
 } from "./tasks.ts";
 export { nextAfter } from "./schedules.ts";
+export type { AgentUsage, SessionUsage, Spend, TokenCounts } from "./usage.ts";

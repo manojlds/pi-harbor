@@ -25,7 +25,7 @@ export interface WorkflowOptions {
 }
 
 /** The memo of a nested call that says which script made it. */
-const SCRIPT = "pw.script";
+const SCRIPT = "ph.script";
 const RUN = "run_agent";
 
 let shared: CodemodeSandbox | undefined;

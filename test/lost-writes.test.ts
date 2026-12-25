@@ -30,7 +30,7 @@ afterAll(async () => {
 });
 
 it("a task's end that could not be stored is stored soon after, not when its session is let go", { timeout: 15_000 }, async () => {
-	failing = { text: "UPDATE pw_work w SET status", times: 2 };
+	failing = { text: "UPDATE ph_work w SET status", times: 2 };
 	const id = await harbor.tasks.start({ agent: `${PREFIX}worker`, content: "hello" }, { id: newSessionId() });
 	expect(await harbor.tasks.wait(id, { timeoutMs: 4000 })).toEqual({ status: "done", text: "echo: hello" });
 	expect(failing.times).toBe(0);
@@ -38,7 +38,7 @@ it("a task's end that could not be stored is stored soon after, not when its ses
 
 it("an answer to an ask that could not be stored is stored soon after", { timeout: 15_000 }, async () => {
 	const session = await harbor.sessions.create(`${PREFIX}worker`, { id: newSessionId() });
-	failing = { text: "WITH settled AS (UPDATE pw_calls", times: 2 };
+	failing = { text: "WITH settled AS (UPDATE ph_calls", times: 2 };
 	expect(await session.ask("hello", { timeoutMs: 4000 })).toEqual({ status: "done", text: "echo: hello" });
 	expect(failing.times).toBe(0);
 });
@@ -48,7 +48,7 @@ it("a wake state that could not be stored is stored soon after, or no other serv
 	const active = async () => (await session.info())?.active;
 	await session.ask("hello");
 	await expect.poll(active, { timeout: 4000 }).toBe(false);
-	failing = { text: "UPDATE pw_sessions SET active = $3, wake_at", times: 1000 };
+	failing = { text: "UPDATE ph_sessions SET active = $3, wake_at", times: 1000 };
 	await session.ask("again");
 	expect(await active()).toBe(true);
 	failing = undefined;

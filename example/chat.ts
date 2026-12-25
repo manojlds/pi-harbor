@@ -4,18 +4,20 @@ import { createServer } from "node:http";
 import { stripTypeScriptTypes } from "node:module";
 import { createChatEndpoint } from "../src/chat.ts";
 import { createHarbor } from "../src/index.ts";
-import { defineTaskAgents } from "../test/task-agents.ts";
+import { defineChatAgents } from "./chat-agents.ts";
 
 /**
- * A chat page with a sign-in, on a scripted model: `node example/chat.ts`, then http://127.0.0.1:4010.
+ * A chat page with a sign-in, that shows what each chat and its agents cost and how full their contexts are. On a
+ * scripted model with made-up prices: `node example/chat.ts`, then http://127.0.0.1:4010.
+ *
+ * `CHAT_MODEL=hy4-flash OPENCODE_API_KEY=... node example/chat.ts` uses a real model of OpenCode Go, which costs money.
  *
  * The sign-in believes any name, so it is for this machine only. What an app replaces is `userOf` and `/sign-in`.
  */
 const port = Number(process.env.PORT ?? 4010);
 const harbor = createHarbor({ connectionString: process.env.DATABASE_URL ?? "postgres://harbor:harbor@127.0.0.1:55450/harbor", name: "chat-example" });
-defineTaskAgents(harbor, "");
+defineChatAgents(harbor, { model: process.env.CHAT_MODEL });
 await harbor.start();
-await harbor.pool.query("CREATE TABLE IF NOT EXISTS test_danger (session_id text, text text)");
 
 const secret = randomBytes(32);
 const sign = (name: string) => createHmac("sha256", secret).update(name).digest("base64url");
@@ -25,7 +27,7 @@ const userOf = (cookies: string | null) => {
 	const [given, wanted] = [Buffer.from(signature), Buffer.from(sign(name))];
 	return given.length === wanted.length && timingSafeEqual(given, wanted) ? { id: decodeURIComponent(name) } : undefined;
 };
-const chat = createChatEndpoint(harbor, { user: (request) => userOf(request.headers.get("cookie")), agents: { assistant: "lead" }, onerror: console.error });
+const chat = createChatEndpoint(harbor, { user: (request) => userOf(request.headers.get("cookie")), agents: { assistant: "assistant" }, usage: true, onerror: console.error });
 
 const server = createServer(async (request, response) => {
 	const path = new URL(request.url ?? "/", "http://x").pathname;

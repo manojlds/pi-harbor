@@ -11,23 +11,24 @@ import { type Also, type Committer as Commits, commitWith, PgStorage } from "./p
 import { EFFECT_KIND } from "./storage.ts";
 import { type HeldTasks, heldTasks, settleTask, startHeld, TaskSettled } from "./tasks.ts";
 import { textOf } from "./transcript.ts";
+import { ModelSizes } from "./usage.ts";
 
 const context = BACKGROUND_CONTEXT;
 
 /** Announced with a session's id when a call for it was stored. */
-export const CALLS_CHANNEL = "pw_calls";
+export const CALLS_CHANNEL = "ph_calls";
 /** Announced with a call's id when its action finished. */
-export const DONE_CHANNEL = "pw_done";
+export const DONE_CHANNEL = "ph_done";
 /** The kind of call that `send()` stores: an input to the session's root conversation. */
-export const INPUT_KIND = "pw.input";
+export const INPUT_KIND = "ph.input";
 /** The kind of call that `ask()` stores: an input whose answer is the call's result. */
-export const ASK_KIND = "pw.ask";
+export const ASK_KIND = "ph.ask";
 /** The kind of call that `abort()` stores: stop what the session is doing. */
-export const ABORT_KIND = "pw.abort";
+export const ABORT_KIND = "ph.abort";
 /** The kind of call that starts an agent's task in the task's own session: an input whose outcome is the task's. */
-export const TASK_KIND = "pw.task";
+export const TASK_KIND = "ph.task";
 /** The kind of call that tells a session's sleeping tool call that a task it waits for ended. */
-export const SIGNAL_KIND = "pw.signal";
+export const SIGNAL_KIND = "ph.signal";
 
 /** What `send()` stores: the text alone, or with the app's own `data` for `onInput`. */
 export type StoredInput = string | { readonly content: string; readonly data: JsonValue };
@@ -123,7 +124,7 @@ export interface HeldSession {
 	 *
 	 * `key` names the effect within the session; one that already landed is not run again (`applied: false`), so a
 	 * tool passes a key of its call, such as `api.callId`. An error from `run` is thrown to the caller and nothing
-	 * changes. The commit records an entry of kind `pw.effect` with the key.
+	 * changes. The commit records an entry of kind `ph.effect` with the key.
 	 */
 	transact<T>(
 		through: Committer,
@@ -199,7 +200,7 @@ class SettleFailed extends Error {}
 
 /** That session `c` has work a server could do now, and none is on it. */
 export const WAITING = `(c.owner IS NULL OR c.lease_until < now()) AND (c.active OR c.wake_at <= now()
-	OR EXISTS (SELECT 1 FROM pw_calls i WHERE i.session_id = c.session_id AND i.status = 'pending'))`;
+	OR EXISTS (SELECT 1 FROM ph_calls i WHERE i.session_id = c.session_id AND i.status = 'pending'))`;
 
 type CallRow = { id: string; session_id: string; request_id: string; kind: string; input: string };
 
@@ -216,6 +217,7 @@ export class SessionHost {
 	readonly #pollMs: number;
 	readonly #idleMs: number;
 	readonly #held = new Map<string, Held>();
+	readonly #sizes: ModelSizes;
 	#timer: NodeJS.Timeout | undefined;
 	#pass: Promise<void> | undefined;
 	#again = false;
@@ -226,6 +228,7 @@ export class SessionHost {
 	constructor(options: HostOptions) {
 		this.#options = options;
 		this.owner = options.owner;
+		this.#sizes = new ModelSizes(options.pool);
 		this.#leaseMs = options.leaseMs ?? 10_000;
 		this.#pollMs = options.pollMs ?? 500;
 		this.#idleMs = options.idleMs ?? 30_000;
@@ -319,11 +322,11 @@ export class SessionHost {
 		// others locked is how servers and deletes would come to wait for each other. Nobody can claim it meanwhile either.
 		const mine = [...this.#held.keys()];
 		await this.#options.pool.query(
-			`UPDATE pw_sessions SET lease_until = now() + $2 * interval '1 millisecond'
-			 WHERE session_id IN (SELECT session_id FROM pw_sessions WHERE owner = $1 AND session_id = ANY($3) FOR NO KEY UPDATE SKIP LOCKED)`,
+			`UPDATE ph_sessions SET lease_until = now() + $2 * interval '1 millisecond'
+			 WHERE session_id IN (SELECT session_id FROM ph_sessions WHERE owner = $1 AND session_id = ANY($3) FOR NO KEY UPDATE SKIP LOCKED)`,
 			[this.owner, this.#leaseMs, mine],
 		);
-		const renewed = await this.#options.pool.query<{ session_id: string; epoch: string }>("SELECT session_id, epoch FROM pw_sessions WHERE owner = $1 AND session_id = ANY($2)", [this.owner, mine]);
+		const renewed = await this.#options.pool.query<{ session_id: string; epoch: string }>("SELECT session_id, epoch FROM ph_sessions WHERE owner = $1 AND session_id = ANY($2)", [this.owner, mine]);
 		const standing = new Map(renewed.rows.map((row) => [row.session_id, Number(row.epoch)]));
 		for (const held of [...this.#held.values()]) {
 			if (standing.get(held.sessionId) === held.epoch) continue;
@@ -341,11 +344,11 @@ export class SessionHost {
 		const room = Math.min(this.#options.claimBatch ?? 20, this.#room());
 		if (room <= 0) return;
 		const claimed = await this.#options.pool.query<{ session_id: string; agent: string; epoch: string }>(
-			`UPDATE pw_sessions s SET owner = $1, epoch = s.epoch + 1, lease_until = now() + $2 * interval '1 millisecond'
+			`UPDATE ph_sessions s SET owner = $1, epoch = s.epoch + 1, lease_until = now() + $2 * interval '1 millisecond'
 			 WHERE s.session_id IN (
-				SELECT c.session_id FROM pw_sessions c
+				SELECT c.session_id FROM ph_sessions c
 				WHERE c.agent = ANY($4) AND ${WAITING}
-				ORDER BY c.active DESC, (SELECT min(i.id) FROM pw_calls i WHERE i.session_id = c.session_id AND i.status = 'pending') NULLS FIRST, c.session_id LIMIT $3 FOR UPDATE SKIP LOCKED)
+				ORDER BY c.active DESC, (SELECT min(i.id) FROM ph_calls i WHERE i.session_id = c.session_id AND i.status = 'pending') NULLS FIRST, c.session_id LIMIT $3 FOR UPDATE SKIP LOCKED)
 			 RETURNING s.session_id, s.agent, s.epoch`,
 			[this.owner, this.#leaseMs, room, [...this.#options.agents.keys()]],
 		);
@@ -357,8 +360,14 @@ export class SessionHost {
 			const factory = this.#options.agents.get(agentName);
 			if (factory === undefined) throw new Error(`Agent ${agentName} is not defined here`);
 			// Inputs whose run was asleep when the session was let go: waited for here again.
-			await this.#options.pool.query("UPDATE pw_calls SET status = 'pending' WHERE session_id = $1 AND status = 'parked'", [sessionId]);
-			const storage = await PgStorage.open(this.#options.pool, sessionId, { epoch });
+			await this.#options.pool.query("UPDATE ph_calls SET status = 'pending' WHERE session_id = $1 AND status = 'parked'", [sessionId]);
+			const storage = await PgStorage.open(this.#options.pool, sessionId, {
+				epoch,
+				onAnswer: (provider, model) => {
+					const window = (typeof agent.models === "function" ? agent.models() : agent.models).getModel(provider, model)?.contextWindow;
+					this.#sizes.keep(provider, model, window).catch((error: unknown) => this.#log("model_size_failed", { model: `${provider}/${model}`, error: String(error) }));
+				},
+			});
 			const session: HeldSession = {
 				id: sessionId,
 				tasks: heldTasks(this.#options.pool, sessionId),
@@ -450,7 +459,7 @@ export class SessionHost {
 		held.writes = held.writes
 			.then(() =>
 				this.#options.pool.query(
-					`UPDATE pw_sessions SET active = $3, wake_at = to_timestamp($4::double precision / 1000)
+					`UPDATE ph_sessions SET active = $3, wake_at = to_timestamp($4::double precision / 1000)
 					 WHERE session_id = $1 AND epoch = $2`,
 					[held.sessionId, held.epoch, wake.active, wake.at ?? null],
 				),
@@ -471,7 +480,7 @@ export class SessionHost {
 		if (this.#held.size === 0) return;
 		for (const held of this.#held.values()) held.ended.clear();
 		const waiting = await this.#options.pool.query<CallRow>(
-			`SELECT id, session_id, request_id, kind, input FROM pw_calls
+			`SELECT id, session_id, request_id, kind, input FROM ph_calls
 			 WHERE session_id = ANY($1) AND status = 'pending' ORDER BY id`,
 			[[...this.#held.keys()]],
 		);
@@ -493,7 +502,7 @@ export class SessionHost {
 		try {
 			// Marked active first: a server that dies right after starting work leaves a row others claim by.
 			held.busyAt = Date.now();
-			await pool.query("UPDATE pw_sessions SET active = true WHERE session_id = $1 AND epoch = $2", [
+			await pool.query("UPDATE ph_sessions SET active = true WHERE session_id = $1 AND epoch = $2", [
 				held.sessionId,
 				held.epoch,
 			]);
@@ -511,7 +520,7 @@ export class SessionHost {
 			if (call.kind === INPUT_KIND && held.agent.onSettled === undefined) {
 				await this.#admit(held, call, input as StoredInput);
 				// Removed only once admitted: after a crash in between, the request ID makes the second submit a no-op.
-				await pool.query("DELETE FROM pw_calls WHERE id = $1", [call.id]);
+				await pool.query("DELETE FROM ph_calls WHERE id = $1", [call.id]);
 				return;
 			}
 			if (call.kind === SIGNAL_KIND) {
@@ -519,7 +528,7 @@ export class SessionHost {
 				// Whatever it says is final: the call has it, had it already, or ended without it.
 				const result = await held.harness.signal(waiter as TaskId, TaskSettled, key, { id }, context);
 				if (result === "invalid") this.#log("signal_invalid", { session: held.sessionId, task: id });
-				await pool.query("DELETE FROM pw_calls WHERE id = $1", [call.id]);
+				await pool.query("DELETE FROM ph_calls WHERE id = $1", [call.id]);
 				return;
 			}
 			if (call.kind === INPUT_KIND || call.kind === ASK_KIND || call.kind === TASK_KIND) {
@@ -624,14 +633,14 @@ export class SessionHost {
 						: { status: "failed", reason: reason ?? "unknown", ...(detail === undefined ? {} : { detail }) },
 			);
 		}
-		await this.#options.pool.query("DELETE FROM pw_calls WHERE id = $1", [call.id]);
+		await this.#options.pool.query("DELETE FROM ph_calls WHERE id = $1", [call.id]);
 	}
 
 	async #settle(id: string, status: "done" | "failed", result: unknown): Promise<void> {
 		for (let tries = 1; ; tries++) {
 			try {
 				await this.#options.pool.query(
-					`WITH settled AS (UPDATE pw_calls SET status = $2, result = $3 WHERE id = $1 AND status = 'pending' RETURNING id)
+					`WITH settled AS (UPDATE ph_calls SET status = $2, result = $3 WHERE id = $1 AND status = 'pending' RETURNING id)
 					 SELECT pg_notify('${DONE_CHANNEL}', id::text) FROM settled`,
 					[id, status, JSON.stringify(result)],
 				);
@@ -656,7 +665,7 @@ export class SessionHost {
 	async #evictIdle(): Promise<void> {
 		const crowded =
 			this.#room() <= 0 &&
-			(await this.#options.pool.query(`SELECT 1 FROM pw_sessions c WHERE c.agent = ANY($1) AND ${WAITING} LIMIT 1`, [[...this.#options.agents.keys()]])).rows.length > 0;
+			(await this.#options.pool.query(`SELECT 1 FROM ph_sessions c WHERE c.agent = ANY($1) AND ${WAITING} LIMIT 1`, [[...this.#options.agents.keys()]])).rows.length > 0;
 		const after = crowded ? 0 : this.#idleMs;
 		const idle = (held: Held) => !held.wake.active && held.queued.size === 0 && Date.now() - held.busyAt >= after;
 		for (const held of [...this.#held.values()]) {
@@ -680,7 +689,7 @@ export class SessionHost {
 	async #cancelStray(held: Held): Promise<void> {
 		const pool = this.#options.pool;
 		// Read before asking who is alive: a call is alive when it starts its task.
-		const waited = await pool.query<{ id: string; waiter: string }>("SELECT id, waiter FROM pw_work WHERE session_id = $1 AND status = 'working' AND waiter IS NOT NULL ORDER BY held DESC", [held.sessionId]);
+		const waited = await pool.query<{ id: string; waiter: string }>("SELECT id, waiter FROM ph_work WHERE session_id = $1 AND status = 'working' AND waiter IS NOT NULL ORDER BY held DESC", [held.sessionId]);
 		if (waited.rows.length === 0) return;
 		const alive = new Set<number>((await held.harness.inspect(context)).tasks.map((task) => task.record.id));
 		for (const row of waited.rows) if (!alive.has(Number(row.waiter))) await settleTask(pool, row.id, { status: "cancelled", reason: "aborted" }, held);
@@ -699,9 +708,9 @@ export class SessionHost {
 			// `active` as the Harness last said it: a call marks it true before it knows whether there is work.
 			.query(
 				`WITH freed AS (
-					UPDATE pw_sessions SET owner = NULL, lease_until = NULL, active = $4 WHERE session_id = $1 AND owner = $2 AND epoch = $3
+					UPDATE ph_sessions SET owner = NULL, lease_until = NULL, active = $4 WHERE session_id = $1 AND owner = $2 AND epoch = $3
 					RETURNING session_id)
-				 UPDATE pw_calls SET status = 'parked' WHERE id = ANY($5) AND status = 'pending' AND session_id IN (SELECT session_id FROM freed)`,
+				 UPDATE ph_calls SET status = 'parked' WHERE id = ANY($5) AND status = 'pending' AND session_id IN (SELECT session_id FROM freed)`,
 				[held.sessionId, this.owner, held.epoch, held.wake.active, asleep],
 			)
 			.catch(() => {});

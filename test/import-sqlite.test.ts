@@ -22,7 +22,7 @@ const options = () => ({ models: createModels(), registry: createRegistry() });
 describe("importSqlite", () => {
 	it("copies a SQLite store into an empty session, which then continues from it", async () => {
 		const pool = await testPool();
-		const directory = await mkdtemp(join(tmpdir(), "pw-import-"));
+		const directory = await mkdtemp(join(tmpdir(), "ph-import-"));
 		const file = join(directory, "store.sqlite");
 		try {
 			const sqlite = await openNodeSqliteStorage(file);

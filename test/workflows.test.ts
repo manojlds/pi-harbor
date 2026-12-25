@@ -131,7 +131,7 @@ describe("workflow scripts", { timeout: 30_000 }, () => {
 		await sleep(300);
 		expect(await runs(id)).toHaveLength(5);
 		expect(await client.tasks.list({ under: id, kind: "question" })).toHaveLength(3);
-		const made = await client.pool.query("SELECT 1 FROM pw_sessions WHERE session_id = ANY($1)", [(await runs(id)).map((task) => task.id)]);
+		const made = await client.pool.query("SELECT 1 FROM ph_sessions WHERE session_id = ANY($1)", [(await runs(id)).map((task) => task.id)]);
 		expect(made.rowCount).toBe(3);
 	});
 });

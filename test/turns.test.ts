@@ -170,13 +170,13 @@ describe("turns", { timeout: 20_000 }, () => {
 		await session.send("note second", { requestId: "r2", data: { tools: ["note"] } });
 		await settled(session.id, "r2");
 		expect(await notes()).toEqual(["first", "second"]);
-		expect((await session.transcript()).map((line) => line.kind)).not.toContain("pw.effect");
+		expect((await session.transcript()).map((line) => line.kind)).not.toContain("ph.effect");
 	});
 
 	it("a server that is the only one takes what its last process held at once", async () => {
 		const agent = `sole-${newSessionId()}`;
 		const pool = await testPool();
-		await pool.query("INSERT INTO pw_sessions (session_id, agent, owner, epoch, lease_until) VALUES ($1, $1, 'gone', 3, now() + interval '1 hour')", [agent]);
+		await pool.query("INSERT INTO ph_sessions (session_id, agent, owner, epoch, lease_until) VALUES ($1, $1, 'gone', 3, now() + interval '1 hour')", [agent]);
 		const answered: string[] = [];
 		const sole = createHarbor({ connectionString: DATABASE_URL, name: "sole", pollMs: 50, sole: true });
 		sole.defineAgent(agent, { models: models(), registry: createRegistry(), model: { provider: "faux", modelId: "small" }, onSettled: (_context, outcome) => void answered.push(outcome.status) });

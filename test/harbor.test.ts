@@ -75,12 +75,12 @@ describe("harbor", () => {
 
 		// Each due time made one call: no run was delivered by both servers.
 		const delivered = await a.pool.query<{ request_id: string; n: string }>(
-			"SELECT count(*) AS n FROM pw_sessions WHERE session_id LIKE $1",
+			"SELECT count(*) AS n FROM ph_sessions WHERE session_id LIKE $1",
 			[`${fresh}:%`],
 		);
 		const runs = Number(delivered.rows[0]?.n);
 		expect(runs).toBeGreaterThanOrEqual(3);
-		const sessions = await a.pool.query<{ session_id: string }>("SELECT session_id FROM pw_sessions WHERE session_id LIKE $1", [`${fresh}:%`]);
+		const sessions = await a.pool.query<{ session_id: string }>("SELECT session_id FROM ph_sessions WHERE session_id LIKE $1", [`${fresh}:%`]);
 		for (const row of sessions.rows) {
 			const transcript = await until("a run's answer", async () => {
 				const lines = await b.sessions.get(row.session_id).transcript();
@@ -108,7 +108,7 @@ describe("harbor", () => {
 		const transcript = await a.sessions.get(sessionId).transcript();
 		expect(transcript.filter((line) => line.kind === "pi.user")).toHaveLength(0);
 		const calls = await a.pool.query<{ n: string; runs: string }>(
-			"SELECT count(*) AS n, count(DISTINCT request_id) AS runs FROM pw_calls WHERE session_id = $1 AND kind = 'note' AND status = 'done'",
+			"SELECT count(*) AS n, count(DISTINCT request_id) AS runs FROM ph_calls WHERE session_id = $1 AND kind = 'note' AND status = 'done'",
 			[sessionId],
 		);
 		expect(Number(calls.rows[0]?.n)).toBe(await notes());
@@ -135,7 +135,7 @@ describe("harbor", () => {
 /** The task ID of the asker's one `ask` tool call, as its request ID carries it. */
 async function askTaskId(harbor: Harbor, askerId: string): Promise<string> {
 	const row = await harbor.pool.query<{ request_id: string }>(
-		"SELECT request_id FROM pw_calls WHERE kind = 'pw.ask' AND request_id LIKE $1",
+		"SELECT request_id FROM ph_calls WHERE kind = 'ph.ask' AND request_id LIKE $1",
 		[`ask:${askerId}:%`],
 	);
 	return (row.rows[0]?.request_id ?? "").split(":").at(-1) ?? "";

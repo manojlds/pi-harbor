@@ -10,6 +10,7 @@ import type { Sandboxes } from "./sandbox.ts";
 import { deleteSessionTree, migrate, prune } from "./storage.ts";
 import { getTasks, listTasks, newTaskId, settleTask, startTask, type TaskInfo, type TaskOutcome, type TaskQuery, type TaskSpec } from "./tasks.ts";
 import type { TranscriptLine } from "./transcript.ts";
+import { type SessionUsage, usageOf } from "./usage.ts";
 
 export interface HarborOptions {
 	/** The Postgres every server of this harbor shares. */
@@ -128,6 +129,11 @@ export interface Session {
 	/** The root conversation as stored now. */
 	transcript(): Promise<TranscriptLine[]>;
 	info(): Promise<SessionInfo | undefined>;
+	/**
+	 * What the session and every agent under it spent, in tokens and dollars, by agent; and how full each one's context
+	 * is. A model request counts once it has ended, also if it failed or was stopped. Undefined if there is no such session.
+	 */
+	usage(): Promise<SessionUsage | undefined>;
 }
 
 /**
@@ -181,7 +187,7 @@ export class Harbor {
 	/** Make the tables if needed, and start running sessions and hearing changes. */
 	async start(): Promise<void> {
 		await migrate(this.pool);
-		if (this.#options.sole) await this.pool.query("UPDATE pw_sessions SET lease_until = NULL, owner = NULL WHERE agent = ANY($1) AND owner IS NOT NULL", [[...this.#agents.keys()]]);
+		if (this.#options.sole) await this.pool.query("UPDATE ph_sessions SET lease_until = NULL, owner = NULL WHERE agent = ANY($1) AND owner IS NOT NULL", [[...this.#agents.keys()]]);
 		await this.#notifier.start();
 		this.#feed.start();
 		this.#host = new SessionHost({
@@ -227,8 +233,8 @@ export class Harbor {
 		create: async (agent: string, options: { id?: string; /** The caller's own transaction to make it in. */ on?: Sql } = {}): Promise<Session> => {
 			const id = options.id ?? randomUUID();
 			const row = await (options.on ?? this.pool).query<{ agent: string }>(
-				`INSERT INTO pw_sessions (session_id, agent) VALUES ($1, $2)
-				 ON CONFLICT (session_id) DO UPDATE SET agent = pw_sessions.agent RETURNING agent`,
+				`INSERT INTO ph_sessions (session_id, agent) VALUES ($1, $2)
+				 ON CONFLICT (session_id) DO UPDATE SET agent = ph_sessions.agent RETURNING agent`,
 				[id, agent],
 			);
 			if (row.rows[0]?.agent !== agent) throw new Error(`Session ${id} is a ${row.rows[0]?.agent}, not a ${agent}`);
@@ -247,9 +253,9 @@ export class Harbor {
 		/** The sessions of `agent` that have work: a run going on, or an input or call not finished yet. */
 		busy: async (agent: string): Promise<string[]> => {
 			const found = await this.pool.query<{ session_id: string }>(
-				`SELECT session_id FROM pw_sessions s WHERE agent = $1
-				 AND (active OR EXISTS (SELECT 1 FROM pw_calls c WHERE c.session_id = s.session_id AND c.status IN ('pending', 'parked'))
-				      OR EXISTS (SELECT 1 FROM pw_work w WHERE w.session_id = s.session_id AND w.status = 'working' AND w.waiter IS NOT NULL)) ORDER BY session_id`,
+				`SELECT session_id FROM ph_sessions s WHERE agent = $1
+				 AND (active OR EXISTS (SELECT 1 FROM ph_calls c WHERE c.session_id = s.session_id AND c.status IN ('pending', 'parked'))
+				      OR EXISTS (SELECT 1 FROM ph_work w WHERE w.session_id = s.session_id AND w.status = 'working' AND w.waiter IS NOT NULL)) ORDER BY session_id`,
 				[agent],
 			);
 			return found.rows.map((row) => row.session_id);
@@ -263,8 +269,8 @@ export class Harbor {
 				`SELECT agent, count(*) FILTER (WHERE waits)::int AS waiting, count(*) FILTER (WHERE NOT waits)::int AS running,
 				        coalesce(extract(epoch FROM now() - min(since) FILTER (WHERE waits)) * 1000, 0)::float8 AS longest
 				 FROM (SELECT c.agent, ${WAITING} AS waits, c.owner IS NOT NULL AND c.lease_until >= now() AND c.active AS runs,
-				              (SELECT min(i.at) FROM pw_calls i WHERE i.session_id = c.session_id AND i.status = 'pending') AS since
-				       FROM pw_sessions c) s
+				              (SELECT min(i.at) FROM ph_calls i WHERE i.session_id = c.session_id AND i.status = 'pending') AS since
+				       FROM ph_sessions c) s
 				 WHERE waits OR runs GROUP BY agent ORDER BY agent`,
 			);
 			return found.rows.map(({ agent, waiting, longest, running }) => ({ agent, waiting, longestMs: Math.max(0, Math.round(longest)), running }));
@@ -277,7 +283,7 @@ export class Harbor {
 			},
 			abort: async (options) => void (await this.#call(id, ABORT_KIND, null, { timeoutMs: 60_000, ...options })),
 			call: (action, input, options) => {
-				if (action.startsWith("pw.")) throw new Error(`${action} is not an action`);
+				if (action.startsWith("ph.")) throw new Error(`${action} is not an action`);
 				return this.#call(id, action, input, options);
 			},
 			ask: (content, options) => this.#call<Answer>(id, ASK_KIND, content, { timeoutMs: 600_000, ...options }),
@@ -285,6 +291,7 @@ export class Harbor {
 			watch: (listener) => this.#feed.watch(id, listener),
 			transcript: async () => (await this.#feed.snapshot(id)).transcript,
 			info: () => this.#info(id),
+			usage: () => usageOf(this.pool, id),
 		}),
 	};
 
@@ -375,11 +382,11 @@ export class Harbor {
 	async #store(sessionId: string, kind: string, input: unknown, requestId: string, on?: Sql): Promise<string> {
 		const stored = await (on ?? this.pool).query<{ id: string }>(
 			`WITH new AS (
-				INSERT INTO pw_calls (session_id, request_id, kind, input)
-				SELECT $1, $2, $3, $4 WHERE EXISTS (SELECT 1 FROM pw_sessions WHERE session_id = $1)
+				INSERT INTO ph_calls (session_id, request_id, kind, input)
+				SELECT $1, $2, $3, $4 WHERE EXISTS (SELECT 1 FROM ph_sessions WHERE session_id = $1)
 				ON CONFLICT (session_id, request_id) DO NOTHING RETURNING id)
 			 SELECT id, pg_notify('${CALLS_CHANNEL}', $1::text) FROM new
-			 UNION ALL SELECT id, NULL FROM pw_calls WHERE session_id = $1 AND request_id = $2`,
+			 UNION ALL SELECT id, NULL FROM ph_calls WHERE session_id = $1 AND request_id = $2`,
 			[sessionId, requestId, kind, JSON.stringify(input ?? null)],
 		);
 		const id = stored.rows[0]?.id;
@@ -401,7 +408,7 @@ export class Harbor {
 			// Asked for before waiting, so a result announced in between is not missed.
 			const announced = this.#announced(id);
 			const row = await this.pool.query<{ status: string; result: string | null }>(
-				"SELECT status, result FROM pw_calls WHERE id = $1",
+				"SELECT status, result FROM ph_calls WHERE id = $1",
 				[id],
 			);
 			const call = row.rows[0];
@@ -441,7 +448,7 @@ export class Harbor {
 
 	async #info(id: string): Promise<SessionInfo | undefined> {
 		const row = await this.pool.query<{ agent: string; owner: string | null; live: boolean | null; active: boolean }>(
-			"SELECT agent, owner, lease_until > now() AS live, active FROM pw_sessions WHERE session_id = $1",
+			"SELECT agent, owner, lease_until > now() AS live, active FROM ph_sessions WHERE session_id = $1",
 			[id],
 		);
 		const session = row.rows[0];

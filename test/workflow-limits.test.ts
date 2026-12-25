@@ -23,10 +23,14 @@ const start = async (code: string) => {
 	const session = await harbor.sessions.create(`${PREFIX}lead`, { id: newSessionId() });
 	return { session, answer: session.ask(`script ${code}`, { timeoutMs: 50_000 }).then((outcome) => JSON.stringify(outcome)) };
 };
-/** Answer the question asked under `id` once `ms` have passed. */
+/** Answer the question asked under `id` `ms` after it was asked. */
 const answerAfter = async (id: string, ms: number) => {
+	let question: { id: string } | undefined;
+	for (const deadline = Date.now() + 20_000; question === undefined && Date.now() < deadline; ) {
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		[question] = await harbor.tasks.list({ under: id, kind: "question", status: "working" });
+	}
 	await new Promise((resolve) => setTimeout(resolve, ms));
-	const [question] = await harbor.tasks.list({ under: id, kind: "question", status: "working" });
 	await harbor.tasks.complete(question?.id as string, "yes");
 };
 

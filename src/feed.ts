@@ -49,14 +49,14 @@ class Follower {
 	}
 
 	async #newest(): Promise<number> {
-		const meta = await this.#pool.query<{ seq: string }>("SELECT next_seq - 1 AS seq FROM pw_meta WHERE session_id = $1", [this.sessionId]);
+		const meta = await this.#pool.query<{ seq: string }>("SELECT next_seq - 1 AS seq FROM ph_meta WHERE session_id = $1", [this.sessionId]);
 		return Number(meta.rows[0]?.seq ?? 0);
 	}
 
 	/** The root conversation's entries of the commits in `(after, upTo]`, oldest first. */
 	async #entries(after: number, upTo: number): Promise<{ seq: number; entry: EntryRecord }[]> {
 		const found = await this.#pool.query<{ commit_seq: string; record: string }>(
-			"SELECT commit_seq, record FROM pw_entries WHERE session_id = $1 AND conversation_id = $2 AND commit_seq > $3 AND commit_seq <= $4 ORDER BY id",
+			"SELECT commit_seq, record FROM ph_entries WHERE session_id = $1 AND conversation_id = $2 AND commit_seq > $3 AND commit_seq <= $4 ORDER BY id",
 			[this.sessionId, ROOT_CONVERSATION_ID, after, upTo],
 		);
 		return found.rows.map((row) => ({ seq: Number(row.commit_seq), entry: JSON.parse(row.record) as EntryRecord }));
@@ -73,7 +73,7 @@ class Follower {
 		const after = this.#lastSeq;
 		const entries = await this.#entries(after, newest);
 		const changed = await this.#pool.query(
-			`SELECT 1 FROM pw_documents d JOIN pw_revisions r ON r.session_id = d.session_id AND r.document_id = d.id
+			`SELECT 1 FROM ph_documents d JOIN ph_revisions r ON r.session_id = d.session_id AND r.document_id = d.id
 			 WHERE d.session_id = $1 AND d.kind = 'pi.live' AND d.scope_kind = 'conversation' AND d.owner_id = $2
 				AND r.seq > $3 AND r.seq <= $4 LIMIT 1`,
 			[this.sessionId, ROOT_CONVERSATION_ID, after, newest],
@@ -178,12 +178,12 @@ class Watcher {
 	async #read(): Promise<void> {
 		const { sessionId } = this;
 		const after = this.view.seq;
-		const meta = await this.#pool.query<{ seq: string }>("SELECT next_seq - 1 AS seq FROM pw_meta WHERE session_id = $1", [sessionId]);
+		const meta = await this.#pool.query<{ seq: string }>("SELECT next_seq - 1 AS seq FROM ph_meta WHERE session_id = $1", [sessionId]);
 		const newest = Number(meta.rows[0]?.seq ?? 0);
 		if (newest <= after) return;
 		const conversations = new Map(this.view.conversations);
 		const known = Math.max(0, ...conversations.keys());
-		const made = await this.#pool.query<{ record: string }>("SELECT record FROM pw_conversations WHERE session_id = $1 AND id > $2 ORDER BY id", [sessionId, known]);
+		const made = await this.#pool.query<{ record: string }>("SELECT record FROM ph_conversations WHERE session_id = $1 AND id > $2 ORDER BY id", [sessionId, known]);
 		for (const row of made.rows) {
 			const record = JSON.parse(row.record) as ConversationRecord;
 			const ownerTaskId = record.owner?.taskId;
@@ -191,10 +191,10 @@ class Watcher {
 		}
 		const entries = await this.#pool.query<{ record: string }>(
 			after === 0
-				? `SELECT e.record FROM pw_conversations c, LATERAL (
-						SELECT id, record FROM pw_entries WHERE session_id = c.session_id AND conversation_id = c.id AND commit_seq <= $3 ORDER BY id DESC LIMIT ${WINDOW}
+				? `SELECT e.record FROM ph_conversations c, LATERAL (
+						SELECT id, record FROM ph_entries WHERE session_id = c.session_id AND conversation_id = c.id AND commit_seq <= $3 ORDER BY id DESC LIMIT ${WINDOW}
 					) e WHERE c.session_id = $1 AND $2::bigint = 0 ORDER BY e.id`
-				: "SELECT record FROM pw_entries WHERE session_id = $1 AND commit_seq > $2 AND commit_seq <= $3 ORDER BY id",
+				: "SELECT record FROM ph_entries WHERE session_id = $1 AND commit_seq > $2 AND commit_seq <= $3 ORDER BY id",
 			[sessionId, after, newest],
 		);
 		const added = new Map<number, EntryRecord[]>();
@@ -209,7 +209,7 @@ class Watcher {
 			if (conversation !== undefined) conversations.set(id, { ...conversation, entries: [...conversation.entries, ...list].slice(-WINDOW) });
 		}
 		const changed = await this.#pool.query<{ id: string; owner_id: string }>(
-			`SELECT DISTINCT d.id, d.owner_id FROM pw_revisions r JOIN pw_documents d ON d.session_id = r.session_id AND d.id = r.document_id
+			`SELECT DISTINCT d.id, d.owner_id FROM ph_revisions r JOIN ph_documents d ON d.session_id = r.session_id AND d.id = r.document_id
 			 WHERE r.session_id = $1 AND r.seq > $2 AND r.seq <= $3 AND d.kind = 'pi.live' AND d.scope_kind = 'conversation' AND d.retired_at IS NULL`,
 			[sessionId, after, newest],
 		);
