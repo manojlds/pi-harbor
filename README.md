@@ -23,7 +23,7 @@ await world.schedules.set("daily", { agent: "extractor", content: "refresh", cro
 const sandboxes = dockerSandboxes({ image: "debian:stable-slim" });
 world.defineAgent("coder", (session) => {
 	const sandbox = sandboxes.open(session.id);
-	return { models, registry, model, env: () => sandbox.env(), dispose: () => sandbox.close() };
+	return { models, registry, model, env: () => sandbox.env(), dispose: (why) => (why === "idle" ? sandbox.rest() : sandbox.close()) };
 });
 const ref = await world.blobs.put(pdfBytes, { contentType: "application/pdf" }); // { key: "sha256:...", size }
 
@@ -147,9 +147,10 @@ transcript line of a failed model request ends in `[failed: <the provider's mess
 - **Effects** hold a database connection and the rows they touched from `run` until the commit, so `run` should
   be short; a second effect in a session waits for the pool like any query. Only Postgres writes are covered:
   a tool's call to another service is still at-least-once.
-- **Sandboxes:** every server must reach the same Docker daemon, so this is one machine's worth; nothing removes a
-  finished session's container but `destroy()`; a lost daemon connection is not reopened; no resource limits
-  unless given as `runArgs`. A command running when its server died is gone (its files are not).
+- **Sandboxes:** every server must reach the same Docker daemon, so this is one machine's worth; a container is
+  stopped only if the agent's `dispose` calls `rest()` when its session goes idle, and removed only by
+  `sessions.delete()` or `destroy()`; a lost daemon connection is not reopened; no resource limits unless given as
+  `runArgs`. A command running when its server died is gone (its files are not).
 - **Blobs** are whole values in Postgres: no streaming, no size limit enforced, nothing collects unused ones.
 - **Takeover latency:** a dead server's sessions are found by polling, one lease after it died.
 - **A server that stalls** (rather than dies) past its lease keeps running a tool until its next commit is refused,
@@ -159,6 +160,17 @@ transcript line of a failed model request ends in `[failed: <the provider's mess
 - **Cron expressions** are parsed by `cron-parser`; only `everyMs` is tested.
 - **Old calls:** finished action calls stay in `pw_calls`; nothing removes them yet.
 - Real model calls, auth, load, schema migrations, upgrades under running sessions.
+
+## Keeping a database over time
+
+- **Schema.** `migrate()` (run by `world.start()`) brings a database to this code's schema: the steps are numbered
+  in `src/storage.ts`, each runs once, and `pw_schema` records how far a database is. A database made by newer code
+  is refused. A change to the tables is a new step; a shipped step is never edited.
+- **Deleting a session.** `world.sessions.delete(id)` removes its history, calls, effects, claim and schedules in
+  one transaction, then its sandbox when the world was given `sandboxes`. A server running it is refused at its
+  next commit and lets it go.
+- **Retention.** Answered calls and the keys of effects are removed after `keepMs` (default 30 days), by whichever
+  server is up, hourly. Sessions themselves are kept until deleted.
 
 ## Moving a store in
 

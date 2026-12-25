@@ -456,6 +456,13 @@ export class PgStorage implements Storage {
 		return new PgStorage(pool, sessionId, options, Number(row.next_id), Number(row.next_seq));
 	}
 
+	/** Open `sessionId` to read it: nothing is written, not even for a session that does not exist, which reads as empty. */
+	static async view(pool: Pool, sessionId: string): Promise<PgStorage> {
+		const meta = await pool.query<{ next_id: string; next_seq: string }>("SELECT next_id, next_seq FROM pw_meta WHERE session_id = $1", [sessionId]);
+		const row = meta.rows[0];
+		return new PgStorage(pool, sessionId, {}, Number(row?.next_id ?? 2), Number(row?.next_seq ?? 1));
+	}
+
 	/** Remove everything stored for `sessionId` in the tables. Its journal, claim and effects are left. */
 	static async erase(pool: Pool, sessionId: string): Promise<void> {
 		const client = await pool.connect();
@@ -519,7 +526,8 @@ export class PgStorage implements Storage {
 			else effect.used = true;
 			// The row lock orders this commit against every other writer of the session, and against a new claim.
 			const meta = await client.query<{ next_id: string; next_seq: string }>("SELECT next_id, next_seq FROM pw_meta WHERE session_id = $1 FOR UPDATE", [session]);
-			if (meta.rows[0] === undefined) throw new Error(`Session ${session} has no storage row`);
+			// Deleted while this storage held it.
+			if (meta.rows[0] === undefined) throw new StorageFenced(session);
 			if (this.#options.epoch !== undefined) {
 				const held = await client.query("SELECT 1 FROM pw_sessions WHERE session_id = $1 AND epoch = $2 FOR SHARE", [session, this.#options.epoch]);
 				if (held.rowCount === 0) throw new StorageFenced(session);

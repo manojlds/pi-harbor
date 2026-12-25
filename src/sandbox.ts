@@ -12,6 +12,11 @@ export interface Sandbox {
 	env(): Promise<ExecutionEnv>;
 	/** Close this server's connection. The sandbox and its files stay for the next server. */
 	close(): Promise<void>;
+	/**
+	 * Close the connection and stop the sandbox's machine, keeping its files: the next `env()`, from any server, starts
+	 * it again. For a session that went idle, called while this server still holds it.
+	 */
+	rest(): Promise<void>;
 }
 
 export interface Sandboxes {
@@ -38,7 +43,8 @@ const DAEMON = "/usr/local/bin/pi-env";
 
 /**
  * One Docker container per session, made at the session's first tool call and kept across turns, servers and
- * server deaths: the working folder lives in it, not on a server. Tools reach it through pi-env's daemon, started
+ * server deaths: the working folder lives in it, not on a server. `rest()` stops it while its session is idle and
+ * `destroy()` removes it; nothing else does. Tools reach it through pi-env's daemon, started
  * with `docker exec`, so every server needs the same Docker daemon within reach. A command that was running when
  * its server died is gone, as on any crash; the files it wrote are there.
  */
@@ -84,6 +90,11 @@ export function dockerSandboxes(options: DockerSandboxOptions = {}): Sandboxes {
 	return {
 		open(sessionId) {
 			let ready: Promise<{ env: ExecutionEnv; connection: Connection }> | undefined;
+			const close = async () => {
+				const opened = ready;
+				ready = undefined;
+				await opened?.then(({ connection }) => connection.close()).catch(() => {});
+			};
 			return {
 				env: async () => {
 					ready ??= ensure(sessionId).then((name) => {
@@ -96,10 +107,11 @@ export function dockerSandboxes(options: DockerSandboxOptions = {}): Sandboxes {
 					});
 					return (await ready).env;
 				},
-				close: async () => {
-					const opened = ready;
-					ready = undefined;
-					await opened?.then(({ connection }) => connection.close()).catch(() => {});
+				close,
+				rest: async () => {
+					await close();
+					// Not there, or stopped already: nothing to stop.
+					await run(docker, ["stop", "-t", "2", nameOf(sessionId)]).catch(() => {});
 				},
 			};
 		},

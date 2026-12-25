@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { createRegistry } from "@earendil-works/pi-durable";
@@ -11,6 +13,7 @@ import { DATABASE_URL, newSessionId } from "./helpers.ts";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 // An image this machine has; any with a shell does.
+const run = promisify(execFile);
 const sandboxes = dockerSandboxes({ image: process.env.PI_WORLD_SANDBOX_IMAGE ?? "python:3.12-slim", prefix: "pw-test-" });
 const worlds: World[] = [];
 const sessions: string[] = [];
@@ -31,8 +34,8 @@ function shellModels(here: string) {
 	return models;
 }
 
-async function server(name: string): Promise<World> {
-	const world = createWorld({ connectionString: DATABASE_URL, name, pollMs: 100, leaseMs: 3000 });
+async function server(name: string, idleMs?: number): Promise<World> {
+	const world = createWorld({ connectionString: DATABASE_URL, name, pollMs: 100, leaseMs: 3000, idleMs, sandboxes });
 	world.defineAgent("coder", (session) => {
 		const sandbox = sandboxes.open(session.id);
 		const registry = createRegistry();
@@ -42,7 +45,7 @@ async function server(name: string): Promise<World> {
 			registry,
 			model: { provider: "faux", modelId: "scripted" },
 			env: () => sandbox.env(),
-			dispose: () => sandbox.close(),
+			dispose: (why) => (why === "idle" ? sandbox.rest() : sandbox.close()),
 		};
 	});
 	worlds.push(world);
@@ -89,5 +92,29 @@ describe("sandbox", () => {
 		const other = await b.sessions.create("coder", { id: otherId });
 		await other.send("sh ls | wc -l", { requestId: "r1" });
 		expect(await answer(b, otherId, 1)).toBe("[b] tool said: 0");
+	}, 90_000);
+
+	it("an idle session's container is stopped and started again by its next tool call; deleting the session removes it", async () => {
+		const sessionId = newSessionId();
+		sessions.push(sessionId);
+		const world = await server("idle", 500);
+		const session = await world.sessions.create("coder", { id: sessionId });
+		await session.send("sh echo kept > note.txt && echo done", { requestId: "r1" });
+		expect(await answer(world, sessionId, 1)).toBe("[idle] tool said: done");
+		const container = (await run("docker", ["ps", "-a", "--filter", `label=pw.session=${sessionId}`, "--format", "{{.Names}}"])).stdout.trim();
+		const running = async () => (await run("docker", ["inspect", "-f", "{{.State.Running}}", container]).catch(() => ({ stdout: "absent" }))).stdout.trim();
+		expect(await running()).toBe("true");
+		for (const deadline = Date.now() + 20_000; (await running()) !== "false"; await sleep(200)) {
+			if (Date.now() > deadline) throw new Error("The idle session's container kept running");
+		}
+
+		await session.send("sh cat note.txt", { requestId: "r2" });
+		expect(await answer(world, sessionId, 2)).toBe("[idle] tool said: kept");
+
+		expect(await world.sessions.delete(sessionId)).toBe(true);
+		expect(await running()).toBe("absent");
+		expect(await session.transcript()).toEqual([]);
+		expect(await session.info()).toBeUndefined();
+		expect(await world.sessions.delete(sessionId)).toBe(false);
 	}, 90_000);
 });

@@ -65,13 +65,37 @@ CREATE INDEX IF NOT EXISTS pw_calls_pending ON pw_calls (session_id, id) WHERE s
 export const EFFECT_KIND = "pw.effect";
 type Effect = { readonly client: PoolClient; committed: boolean };
 
-/** Create the tables. Safe to run again, and from several servers at once. */
+/**
+ * The schema's history. A step is run once, in order, and never changed after it shipped: a change to the tables is
+ * a new step. Step 1 is the tables as they were before steps were counted, written so that a database that already
+ * has them passes through it untouched.
+ */
+const MIGRATIONS: readonly string[] = [
+	SCHEMA + BLOBS_SCHEMA + TABLES_SCHEMA,
+	// When a call was stored: what finished calls are removed by.
+	"ALTER TABLE pw_calls ADD COLUMN IF NOT EXISTS at timestamptz NOT NULL DEFAULT now()",
+];
+
+/** The schema version this code reads and writes: the number of steps in its history. */
+export const SCHEMA_VERSION = MIGRATIONS.length;
+
+/**
+ * Bring the tables to this code's schema: create them, or run the steps a database made by older code lacks. Safe to
+ * run again, and from several servers at once. A database made by newer code is refused: its tables may have changed
+ * in ways this code would misread.
+ */
 export async function migrate(pool: Pool): Promise<void> {
 	const client = await pool.connect();
 	try {
 		await client.query("BEGIN");
 		await client.query("SELECT pg_advisory_xact_lock(7274001)");
-		await client.query(SCHEMA + BLOBS_SCHEMA + TABLES_SCHEMA);
+		await client.query("CREATE TABLE IF NOT EXISTS pw_schema (singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton), version integer NOT NULL)");
+		await client.query("INSERT INTO pw_schema (version) VALUES (0) ON CONFLICT DO NOTHING");
+		const stored = await client.query<{ version: number }>("SELECT version FROM pw_schema");
+		const version = (stored.rows[0] as { version: number }).version;
+		if (version > SCHEMA_VERSION) throw new Error(`The database is at pi-world schema ${version}; this code knows up to ${SCHEMA_VERSION}. Run a newer pi-world.`);
+		for (let step = version; step < SCHEMA_VERSION; step++) await client.query(MIGRATIONS[step] as string);
+		if (version < SCHEMA_VERSION) await client.query("UPDATE pw_schema SET version = $1", [SCHEMA_VERSION]);
 		await client.query("COMMIT");
 	} catch (error) {
 		await client.query("ROLLBACK").catch(() => {});
@@ -79,6 +103,46 @@ export async function migrate(pool: Pool): Promise<void> {
 	} finally {
 		client.release();
 	}
+}
+
+/** Every table that holds rows of one session, by `session_id`. */
+const SESSION_TABLES = ["pw_meta", "pw_record_ids", "pw_conversations", "pw_entries", "pw_tasks", "pw_submissions", "pw_documents", "pw_revisions", "pw_journal", "pw_calls", "pw_effects"];
+
+/**
+ * Remove a session for good: its history, its calls and effects, its claim, and the schedules that send to it. One
+ * transaction. A server that holds it is refused at its next commit and lets it go. Returns whether there was one.
+ * Its sandbox, if it has one, is the caller's to destroy.
+ */
+export async function deleteSession(pool: Pool, sessionId: string): Promise<boolean> {
+	const client = await pool.connect();
+	try {
+		await client.query("BEGIN");
+		// First, and locked: a commit in flight under the claim either landed before this or finds no claim.
+		const claim = await client.query("DELETE FROM pw_sessions WHERE session_id = $1", [sessionId]);
+		let found = claim.rowCount !== 0;
+		for (const table of SESSION_TABLES) {
+			const removed = await client.query(`DELETE FROM ${table} WHERE session_id = $1`, [sessionId]);
+			found ||= removed.rowCount !== 0;
+		}
+		await client.query("DELETE FROM pw_schedules WHERE spec::jsonb ->> 'sessionId' = $1", [sessionId]);
+		await client.query("COMMIT");
+		return found;
+	} catch (error) {
+		await client.query("ROLLBACK").catch(() => {});
+		throw error;
+	} finally {
+		client.release();
+	}
+}
+
+/**
+ * Remove what finished longer than `keepMs` ago: calls that were answered, and the keys of effects, which only stop
+ * a tool call that is run again after a crash from applying its effect twice. Returns how many rows went.
+ */
+export async function prune(pool: Pool, keepMs: number): Promise<number> {
+	const calls = await pool.query("DELETE FROM pw_calls WHERE status <> 'pending' AND at < now() - $1 * interval '1 millisecond'", [keepMs]);
+	const effects = await pool.query("DELETE FROM pw_effects WHERE at < now() - $1 * interval '1 millisecond'", [keepMs]);
+	return (calls.rowCount ?? 0) + (effects.rowCount ?? 0);
 }
 
 /**

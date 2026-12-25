@@ -58,8 +58,13 @@ export interface AgentDefinition {
 	 * returns leaves it to the next owner. An error from it is logged and it is not called again.
 	 */
 	readonly onSettled?: (context: ActionContext, outcome: Answer) => void | Promise<void>;
-	/** Called when this server lets the session go or loses it: close what the definition opened for it, such as a sandbox connection. */
-	readonly dispose?: () => void | Promise<void>;
+	/**
+	 * Called when this server no longer holds the session: close what the definition opened for it, such as a sandbox
+	 * connection. `why` is `"idle"` when the session had nothing to do and was let go, still under this server's
+	 * claim, so nobody else is using what it opened (the time to stop a sandbox); `"stopped"` when the server is
+	 * stopping; `"lost"` when another server took the session or it was deleted.
+	 */
+	readonly dispose?: (why: "idle" | "stopped" | "lost") => void | Promise<void>;
 }
 
 /** The part of a tool's `api` (or an action's `root`) that `transact` commits through. */
@@ -192,7 +197,7 @@ export class SessionHost {
 		this.#stopped = true;
 		clearInterval(this.#timer);
 		await this.#pass;
-		for (const held of [...this.#held.values()]) await this.#release(held);
+		for (const held of [...this.#held.values()]) await this.#release(held, "stopped");
 	}
 
 	/** The sessions this server holds now. */
@@ -220,7 +225,7 @@ export class SessionHost {
 		for (const held of [...this.#held.values()]) {
 			if (standing.get(held.sessionId) === held.epoch) continue;
 			this.#log("lost", { session: held.sessionId });
-			this.#drop(held);
+			void this.#drop(held);
 			await held.harness.close(context).catch(() => {});
 		}
 	}
@@ -275,7 +280,7 @@ export class SessionHost {
 						if (report.kind !== "storage_failed") return;
 						// Fenced or the database failed: this view of the session is over. Whoever holds the claim continues.
 						this.#log("storage_failed", { session: sessionId, error: String(report.error) });
-						if (held !== undefined) this.#drop(held);
+						if (held !== undefined) void this.#drop(held);
 					},
 				},
 				context,
@@ -306,12 +311,12 @@ export class SessionHost {
 	}
 
 	/** Forget a session here, if `held` is still how this server holds it. */
-	#drop(held: Held): void {
+	#drop(held: Held, why: "idle" | "stopped" | "lost" = "lost"): Promise<void> {
 		clearTimeout(held.alarm);
-		if (this.#held.get(held.sessionId) !== held) return;
+		if (this.#held.get(held.sessionId) !== held) return Promise.resolve();
 		this.#held.delete(held.sessionId);
-		void Promise.resolve()
-			.then(() => held.agent.dispose?.())
+		return Promise.resolve()
+			.then(() => held.agent.dispose?.(why))
 			.catch((error) => this.#log("dispose_failed", { session: held.sessionId, error: String(error) }));
 	}
 
@@ -451,15 +456,17 @@ export class SessionHost {
 		const now = Date.now();
 		for (const held of [...this.#held.values()]) {
 			if (held.wake.active || held.queued.size > 0 || held.asks > 0 || now - held.busyAt < this.#idleMs) continue;
-			await this.#release(held);
+			await this.#release(held, "idle");
 		}
 	}
 
-	async #release(held: Held): Promise<void> {
-		this.#drop(held);
+	async #release(held: Held, why: "idle" | "stopped"): Promise<void> {
+		const disposed = this.#drop(held, why);
 		await held.calls.catch(() => {});
 		await held.harness.close(context).catch(() => {});
 		await held.writes;
+		// Before the claim is given up: until then no other server uses what the definition opened.
+		await disposed;
 		await this.#options.pool
 			.query("UPDATE pw_sessions SET owner = NULL, lease_until = NULL WHERE session_id = $1 AND owner = $2 AND epoch = $3", [
 				held.sessionId,

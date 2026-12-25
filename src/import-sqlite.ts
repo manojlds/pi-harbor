@@ -252,7 +252,7 @@ async function sameRevisions(pool: Pool, sessionId: string, file: string, prefix
 /** Compare `file` with the tables of `sessionId` through Pi Durable's storages; an empty list means the import holds what the file holds. */
 export async function verifyImport(pool: Pool, sessionId: string, file: string, options: { prefix?: string; limit?: number } = {}): Promise<string[]> {
 	const sqlite = await openNodeSqliteStorage(file, options.prefix === undefined ? {} : { prefix: options.prefix });
-	const tables = await PgStorage.open(pool, sessionId);
+	const tables = await PgStorage.view(pool, sessionId);
 	try {
 		const differences = await compareStorages(sqlite as unknown as Storage, tables, { ...(await documentsOf(pool, sessionId)), limit: options.limit });
 		return [...differences, ...(await sameRevisions(pool, sessionId, file, options.prefix ?? ""))];
@@ -265,7 +265,7 @@ export async function verifyImport(pool: Pool, sessionId: string, file: string, 
 /** Compare the journal of `sessionId` with its tables; an empty list means `importJournal` moved everything. */
 export async function verifyJournalImport(pool: Pool, sessionId: string, options: { limit?: number } = {}): Promise<string[]> {
 	const journal = await PgJournalStorage.open(pool, sessionId);
-	const tables = await PgStorage.open(pool, sessionId);
+	const tables = await PgStorage.view(pool, sessionId);
 	try {
 		const differences = await compareStorages(journal as unknown as Storage, tables, { ...(await documentsOf(pool, sessionId)), limit: options.limit });
 		if (journal.lastSeq !== tables.lastSeq) differences.push(`newest seq: ${journal.lastSeq} against ${tables.lastSeq}`);

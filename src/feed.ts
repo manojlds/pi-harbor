@@ -93,7 +93,7 @@ class Follower {
 	}
 
 	async #live(): Promise<unknown> {
-		this.#storage ??= PgStorage.open(this.#pool, this.sessionId);
+		this.#storage ??= PgStorage.view(this.#pool, this.sessionId);
 		const storage = await this.#storage;
 		const record = await storage.findDocument({ kind: "pi.live", scope: { kind: "conversation", conversationId: ROOT_CONVERSATION_ID } }, "current", context);
 		if (record === undefined) return {};

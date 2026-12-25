@@ -5,7 +5,8 @@ import { type FeedEvent, JournalFeed, type Listener } from "./feed.ts";
 import { type AgentFactory, type Answer, ASK_KIND, CALLS_CHANNEL, DONE_CHANNEL, INPUT_KIND, SessionHost } from "./host.ts";
 import { removeSchedule, type Schedule, setSchedule } from "./schedules.ts";
 import { Notifier } from "./notify.ts";
-import { migrate } from "./storage.ts";
+import type { Sandboxes } from "./sandbox.ts";
+import { deleteSession, migrate, prune } from "./storage.ts";
 import type { TranscriptLine } from "./transcript.ts";
 
 export interface WorldOptions {
@@ -19,6 +20,13 @@ export interface WorldOptions {
 	readonly pollMs?: number;
 	/** How long a session with nothing to do stays open on a server before it is let go. Default 30 s. */
 	readonly idleMs?: number;
+	/** The sandboxes the agents open, so that deleting a session removes its sandbox too. */
+	readonly sandboxes?: Sandboxes;
+	/**
+	 * How long answered calls and the keys of effects are kept: an effect's key stops a tool call that is run again
+	 * after a crash from applying it twice, so keep them longer than any run can be interrupted for. Default 30 days.
+	 */
+	readonly keepMs?: number;
 	/** Where immutable files go. Default: the world's own Postgres. */
 	readonly blobs?: Blobs;
 	readonly log?: (event: string, fields: Record<string, unknown>) => void;
@@ -92,6 +100,7 @@ export class World {
 	readonly #feed: JournalFeed;
 	readonly #waiting = new Map<string, Set<() => void>>();
 	#host: SessionHost | undefined;
+	#pruning: NodeJS.Timeout | undefined;
 
 	constructor(options: WorldOptions) {
 		this.#options = options;
@@ -133,10 +142,20 @@ export class World {
 			log: this.#options.log,
 		});
 		this.#host.start();
+		// Every server prunes: the deletes are cheap, and whichever is up does it.
+		const pruneNow = () =>
+			void prune(this.pool, this.#options.keepMs ?? 30 * 24 * 3_600_000).then(
+				(removed) => removed > 0 && this.#options.log?.("pruned", { host: this.owner, rows: removed }),
+				(error) => this.#options.log?.("prune_failed", { host: this.owner, error: String(error) }),
+			);
+		pruneNow();
+		this.#pruning = setInterval(pruneNow, 3_600_000);
+		this.#pruning.unref();
 	}
 
 	/** Give this server's sessions up, so others continue them at once, and close its connections. */
 	async stop(): Promise<void> {
+		clearInterval(this.#pruning);
 		await this.#host?.stop();
 		this.#feed.close();
 		await this.#notifier.close();
@@ -157,6 +176,16 @@ export class World {
 			);
 			if (row.rows[0]?.agent !== agent) throw new Error(`Session ${id} is a ${row.rows[0]?.agent}, not a ${agent}`);
 			return this.sessions.get(id);
+		},
+		/**
+		 * Remove a session for good: its history, calls, claim and schedules, in one transaction, then its sandbox when
+		 * the world was given `sandboxes`. A server running it is refused at its next commit and lets it go; a model
+		 * request in flight is not cancelled. Returns whether there was such a session.
+		 */
+		delete: async (id: string): Promise<boolean> => {
+			const found = await deleteSession(this.pool, id);
+			await this.#options.sandboxes?.destroy(id);
+			return found;
 		},
 		get: (id: string): Session => ({
 			id,
