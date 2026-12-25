@@ -1,9 +1,11 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { AssistantEntry, Harness } from "@earendil-works/pi-durable";
-import type { Conversation, HarnessOptions, Wake } from "@earendil-works/pi-durable";
+import type { CommitOptions, Conversation, EntryRecord, HarnessOptions, Tx, Wake } from "@earendil-works/pi-durable";
+import type { Context } from "@earendil-works/chord/context";
+import type { JsonValue } from "@earendil-works/chord/json";
 import type { Pool } from "pg";
 import { deliverDue } from "./schedules.ts";
-import { PgStorage } from "./pg-storage.ts";
+import { type Also, type Committer as Commits, commitWith, PgStorage } from "./pg-storage.ts";
 import { EFFECT_KIND } from "./storage.ts";
 import { textOf } from "./transcript.ts";
 
@@ -17,9 +19,29 @@ export const DONE_CHANNEL = "pw_done";
 export const INPUT_KIND = "pw.input";
 /** The kind of call that `ask()` stores: an input whose answer is the call's result. */
 export const ASK_KIND = "pw.ask";
+/** The kind of call that `abort()` stores: stop what the session is doing. */
+export const ABORT_KIND = "pw.abort";
+
+/** What `send()` stores: the text alone, or with the app's own `data` for `onInput`. */
+export type StoredInput = string | { readonly content: string; readonly data: JsonValue };
 
 /** What `ask()` resolves with: the answer's text, or why there is none. */
 export type Answer = { status: "done"; text: string } | { status: "unanswered"; reason: string };
+
+/** How the run of a sent input ended, for `onSettled`. */
+export type Outcome =
+	| { status: "done"; text: string; /** The answer as the transcript has it. */ entry: EntryRecord }
+	| { status: "unanswered"; /** Pi Durable's reason, such as `aborted`, `model_error` or `turn_limit`. */ reason: string; detail?: JsonValue };
+
+/** An input as `onInput` sees it, in the commit that admits it. */
+export interface AdmittedInput {
+	readonly sessionId: string;
+	readonly root: Conversation;
+	readonly requestId: string;
+	readonly content: string;
+	/** What was given to `send()` with it. */
+	readonly data: JsonValue | undefined;
+}
 
 /** What an action gets: the session's Harness on the server that holds it. */
 export interface ActionContext {
@@ -57,7 +79,14 @@ export interface AgentDefinition {
 	 * do when work stops without the agent saying so. It runs at least once per input: a server that dies before it
 	 * returns leaves it to the next owner. An error from it is logged and it is not called again.
 	 */
-	readonly onSettled?: (context: ActionContext, outcome: Answer) => void | Promise<void>;
+	readonly onSettled?: (context: ActionContext, outcome: Outcome) => void | Promise<void>;
+	/**
+	 * Called inside the commit that admits an input sent with `send()` (or by a schedule), once per input: change the
+	 * session for the run it starts, such as its model, effort and tools with Pi Durable's `configure(tx, root.id, ...)`,
+	 * or a document. It may write documents only, not entries or tasks. An error from it is logged, and the input is
+	 * settled `unanswered` with reason `refused`.
+	 */
+	readonly onInput?: (tx: Tx, input: AdmittedInput) => void | Promise<void>;
 	/**
 	 * Called when this server no longer holds the session: close what the definition opened for it, such as a sandbox
 	 * connection. `why` is `"idle"` when the session had nothing to do and was let go, still under this server's
@@ -96,6 +125,12 @@ export interface HeldSession {
 			write?: (tx: any) => unknown;
 		},
 	): Promise<{ applied: true; value: T } | { applied: false }>;
+	/**
+	 * A commit of `through` (a tool's `api`, a conversation) that carries the app's own SQL: `change` hands writes to
+	 * `also`, and they run in the Postgres transaction the commit is written in. Both land or neither does. Unlike
+	 * `transact`, the SQL is decided inside the commit, may not be read from, and is not remembered by a key.
+	 */
+	commit<T>(through: Commits, change: (tx: Tx, also: Also) => T | Promise<T>, context?: Context, options?: CommitOptions): Promise<T>;
 }
 
 /** An agent's definition, or a function that makes it for one session: for tools and an `env` that know their session. */
@@ -140,6 +175,9 @@ type Held = {
 	/** The asks admitted here, by call id: pending in the table until answered, and not to be queued again. */
 	readonly admitted: Set<string>;
 };
+
+/** `onInput` threw: the input was not admitted and will not be. */
+class InputRefused extends Error {}
 
 type CallRow = { id: string; session_id: string; request_id: string; kind: string; input: string };
 
@@ -261,6 +299,7 @@ export class SessionHost {
 							await effect.write?.(tx);
 						}, context),
 					),
+				commit: (through, change, within, options) => commitWith(storage, through, change, within ?? context, options),
 			};
 			const agent = typeof factory === "function" ? await factory(session) : factory;
 			let held: Held | undefined;
@@ -375,8 +414,13 @@ export class SessionHost {
 				held.epoch,
 			]);
 			const input: unknown = JSON.parse(call.input);
+			if (call.kind === ABORT_KIND) {
+				await held.root.abort(context);
+				await this.#settle(call.id, "done", null);
+				return;
+			}
 			if (call.kind === INPUT_KIND && held.agent.onSettled === undefined) {
-				await held.root.submit({ type: "input", content: input as string, requestId: call.request_id }, context);
+				await this.#admit(held, call, input as StoredInput);
 				// Removed only once admitted: after a crash in between, the request ID makes the second submit a no-op.
 				await pool.query("DELETE FROM pw_calls WHERE id = $1", [call.id]);
 				return;
@@ -385,35 +429,25 @@ export class SessionHost {
 				// Admitted here, settled whenever the run ends: the session's other calls do not wait for it. After a
 				// crash the next owner comes by again, finds the same submission by its request ID, and waits in turn.
 				const ask = call.kind === ASK_KIND;
-				const submission = await held.root.submit(
-					ask
-						? { type: "input", content: input as string, requestId: call.request_id, whenBusy: "followUp" }
-						: { type: "input", content: input as string, requestId: call.request_id },
-					context,
-				);
+				const submission = ask
+					? await held.root.submit({ type: "input", content: input as string, requestId: call.request_id, whenBusy: "followUp" }, context)
+					: await this.#admit(held, call, input as StoredInput);
 				held.asks++;
 				held.admitted.add(call.id);
 				void submission
 					.wait(context)
-					.then(async (settled): Promise<Answer> => {
+					.then(async (settled): Promise<Outcome> => {
 						if (settled.status !== "done" || settled.type !== "input") {
-							return { status: "unanswered", reason: settled.status === "done" ? "not an input" : settled.reason };
+							if (settled.status === "done") return { status: "unanswered", reason: "not an input" };
+							return { status: "unanswered", reason: settled.reason, ...(settled.detail === undefined ? {} : { detail: settled.detail }) };
 						}
-						const answer = await held.root.commit((tx) => tx.entry(AssistantEntry, settled.answer), context);
-						return { status: "done", text: (answer?.model ?? []).map((message) => textOf(message.content)).join("") };
+						const entry = (await held.root.commit((tx) => tx.entry(AssistantEntry, settled.answer), context)) as EntryRecord;
+						return { status: "done", text: (entry.model ?? []).map((message) => textOf(message.content)).join(""), entry };
 					})
 					.then(
 						async (answer) => {
-							if (ask) return this.#settle(call.id, "done", answer);
-							try {
-								await held.agent.onSettled?.(
-									{ sessionId: held.sessionId, harness: held.harness, root: held.root, requestId: call.request_id },
-									answer,
-								);
-							} catch (error) {
-								this.#log("on_settled_failed", { session: held.sessionId, error: String(error) });
-							}
-							await pool.query("DELETE FROM pw_calls WHERE id = $1", [call.id]);
+							if (ask) return this.#settle(call.id, "done", answer.status === "done" ? { status: "done", text: answer.text } : { status: "unanswered", reason: answer.reason });
+							await this.#settled(held, call, answer);
 						},
 						// The Harness closed or failed under the wait: the call stays for the next owner.
 						() => {},
@@ -435,10 +469,45 @@ export class SessionHost {
 			// A session lost meanwhile failed for that reason: the call stays pending for whoever holds it now.
 			if (this.#held.get(held.sessionId) !== held) return;
 			this.#log("call_failed", { session: held.sessionId, kind: call.kind, error: String(error) });
+			if (error instanceof InputRefused) await this.#settled(held, call, { status: "unanswered", reason: "refused", detail: error.message }).catch(() => {});
 			if (call.kind !== INPUT_KIND && call.kind !== ASK_KIND) await this.#settle(call.id, "failed", String((error as Error).message ?? error));
 		} finally {
 			held.busyAt = Date.now();
 		}
+	}
+
+	/** Admit a sent input, `onInput` first in the same commit. One that was admitted before a crash is found, not repeated. */
+	async #admit(held: Held, call: CallRow, input: StoredInput) {
+		const { content, data } = typeof input === "string" ? { content: input, data: undefined } : input;
+		const { onInput } = held.agent;
+		const draft = { type: "input", content, requestId: call.request_id } as const;
+		if (onInput === undefined) return held.root.submit(draft, context);
+		const id = await held.root.commit(async (tx) => {
+			const before = await tx.submissionByRequest(held.root.id, call.request_id);
+			if (before !== undefined) return before.id;
+			try {
+				await onInput(tx, { sessionId: held.sessionId, root: held.root, requestId: call.request_id, content, data });
+			} catch (error) {
+				throw new InputRefused(String((error as Error)?.message ?? error));
+			}
+			return held.root.admit(tx, draft);
+		}, context);
+		held.harness.resume();
+		const submission = await held.harness.submission(id, context);
+		if (submission === undefined) throw new Error(`Submission ${id} is gone`);
+		return submission;
+	}
+
+	/** Tell the app how a sent input ended, then forget the input: a server that dies in between leaves it to the next owner. */
+	async #settled(held: Held, call: CallRow, outcome: Outcome): Promise<void> {
+		try {
+			await held.agent.onSettled?.({ sessionId: held.sessionId, harness: held.harness, root: held.root, requestId: call.request_id }, outcome);
+		} catch (error) {
+			// Lost or closed under it: not the app's answer. The input stays for whoever holds the session next.
+			if (this.#held.get(held.sessionId) !== held) return;
+			this.#log("on_settled_failed", { session: held.sessionId, error: String(error) });
+		}
+		await this.#options.pool.query("DELETE FROM pw_calls WHERE id = $1", [call.id]);
 	}
 
 	async #settle(id: string, status: "done" | "failed", result: unknown): Promise<void> {
@@ -468,10 +537,12 @@ export class SessionHost {
 		// Before the claim is given up: until then no other server uses what the definition opened.
 		await disposed;
 		await this.#options.pool
-			.query("UPDATE pw_sessions SET owner = NULL, lease_until = NULL WHERE session_id = $1 AND owner = $2 AND epoch = $3", [
+			// `active` as the Harness last said it: a call marks it true before it knows whether there is work.
+			.query("UPDATE pw_sessions SET owner = NULL, lease_until = NULL, active = $4 WHERE session_id = $1 AND owner = $2 AND epoch = $3", [
 				held.sessionId,
 				this.owner,
 				held.epoch,
+				held.wake.active,
 			])
 			.catch(() => {});
 		this.#log("released", { session: held.sessionId });

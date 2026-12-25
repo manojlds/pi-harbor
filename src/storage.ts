@@ -74,6 +74,9 @@ const MIGRATIONS: readonly string[] = [
 	SCHEMA + BLOBS_SCHEMA + TABLES_SCHEMA,
 	// When a call was stored: what finished calls are removed by.
 	"ALTER TABLE pw_calls ADD COLUMN IF NOT EXISTS at timestamptz NOT NULL DEFAULT now()",
+	// What a feed reads after each commit: the entries and document changes since the last one it told of.
+	`CREATE INDEX IF NOT EXISTS pw_entries_commit ON pw_entries (session_id, commit_seq);
+	 CREATE INDEX IF NOT EXISTS pw_revisions_seq ON pw_revisions (session_id, seq);`,
 ];
 
 /** The schema version this code reads and writes: the number of steps in its history. */

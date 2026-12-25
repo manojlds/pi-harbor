@@ -1,8 +1,9 @@
 import type { Context } from "@earendil-works/chord/context";
 import { apply } from "@earendil-works/chord/delta";
 import type { JsonValue } from "@earendil-works/chord/json";
-import { StorageRequestError } from "@earendil-works/pi-durable";
+import { defineDoc, ROOT_CONVERSATION_ID, StorageRequestError } from "@earendil-works/pi-durable";
 import type {
+	CommitOptions,
 	CommitResult,
 	ConversationId,
 	ConversationQuery,
@@ -28,6 +29,7 @@ import type {
 	TaskId,
 	TaskQuery,
 	TaskRecord,
+	Tx,
 } from "@earendil-works/pi-durable";
 import { randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
@@ -409,6 +411,44 @@ const page = <T extends { id: number }>(values: T[], limit: number, order: "asce
 	return { items, next: { after: (items.at(-1) as T).id, order } };
 };
 
+/** Where `commitWith` marks a commit that carries attached SQL: a document, so the transcript shows nothing of it. */
+const AttachedDoc = defineDoc<{ ids: string[] }>({
+	kind: "pw.attached",
+	version: 1,
+	scope: "conversation",
+	history: "latest",
+	fork: "initial",
+	initial: () => ({ ids: [] }),
+	checkpointWhen: () => true,
+});
+
+/** Anything of Durable that makes a Session commit: a conversation, a Harness, a tool's `api`, a task's runtime. */
+export type Committer = {
+	commit<U>(change: (tx: Tx) => U | Promise<U>, context: Context, options?: CommitOptions): Promise<U>;
+};
+/** Has `run` make SQL writes in the transaction of the commit it is given in; `stored` is told once that is in the database. */
+export type Also = (run: (sql: PoolClient) => Promise<void>, stored?: () => void) => void;
+
+/**
+ * A Session commit of `through` that carries the app's own SQL: what `change` hands to `also` runs in the Postgres
+ * transaction the commit is written in, after the commit's records. Both land or neither does. `run` should carry
+ * what to write, not read and decide: nothing is locked until the commit is written.
+ */
+export async function commitWith<T>(storage: PgStorage, through: Committer, change: (tx: Tx, also: Also) => T | Promise<T>, context: Context, options?: CommitOptions): Promise<T> {
+	const ids: string[] = [];
+	try {
+		const value = await through.commit(async (tx) => {
+			const result = await change(tx, (run, stored) => void ids.push(storage.attach(run, stored)));
+			if (ids.length > 0) (await tx.doc(AttachedDoc, ROOT_CONVERSATION_ID)).ids = [...ids];
+			return result;
+		}, context, options);
+		if (ids.some((id) => storage.detach(id))) throw new Error("A commit was stored without the SQL attached to it");
+		return value;
+	} finally {
+		for (const id of ids) storage.detach(id);
+	}
+}
+
 type Effect = { readonly client: PoolClient; used: boolean };
 /** SQL that goes into the transaction of the commit carrying its marker entry. */
 type Attached = { run(sql: PoolClient): Promise<void>; stored?(): void };
@@ -649,22 +689,31 @@ export class PgStorage implements Storage {
 		return id;
 	}
 
-	/** Forget an `attach` whose commit was not made. One that already ran is not undone: its commit stands. */
-	detach(id: string): void {
-		this.#attached.delete(id);
+	/**
+	 * Forget an `attach` whose commit was not made. One that already ran is not undone: its commit stands. Returns
+	 * whether it was still waiting for its commit.
+	 */
+	detach(id: string): boolean {
+		return this.#attached.delete(id);
 	}
 
 	/** The attached writes that `writes` carries the markers of, in order. */
 	#attachedOf(writes: readonly StorageWrite[]): Attached[] {
 		if (this.#attached.size === 0) return [];
 		const runs: Attached[] = [];
-		for (const write of writes) {
-			if (write.type !== "entry" || write.value.kind !== EFFECT_KIND) continue;
-			const id = (write.value.data as { id?: string } | undefined)?.id ?? "";
+		const take = (id: string) => {
 			const run = this.#attached.get(id);
-			if (run === undefined) continue;
+			if (run === undefined) return;
 			this.#attached.delete(id);
 			runs.push(run);
+		};
+		for (const write of writes) {
+			if (write.type === "entry" && write.value.kind === EFFECT_KIND) take((write.value.data as { id?: string } | undefined)?.id ?? "");
+			// `commitWith`'s marker. A change names its document by number only, so it is known by the IDs in it.
+			else if (write.type === "document.create" || write.type === "document.change") {
+				const text = JSON.stringify(write.content);
+				if (text.length < 4000) for (const id of [...this.#attached.keys()]) if (text.includes(id)) take(id);
+			}
 		}
 		return runs;
 	}

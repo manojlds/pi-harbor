@@ -1,6 +1,6 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
-import type { DocumentId, EntryRecord } from "@earendil-works/pi-durable";
+import type { ConversationRecord, DocumentId, EntryRecord, LiveState } from "@earendil-works/pi-durable";
 import type pg from "pg";
 import type { Notifier } from "./notify.ts";
 import { PgStorage } from "./pg-storage.ts";
@@ -121,6 +121,116 @@ class Follower {
 	}
 }
 
+/** How many of a conversation's newest entries a `SessionView` keeps. */
+const WINDOW = 100;
+
+/** One conversation as `watch` shows it. */
+export interface ConversationState {
+	readonly id: number;
+	/** The task that started it, for a child conversation. */
+	readonly ownerTaskId: number | undefined;
+	/** Its newest entries (at most 100) as stored, oldest first. */
+	readonly entries: readonly EntryRecord[];
+	/** Its `pi.live` document: the answer being generated in `generation.message`, the running tools in `tools`. */
+	readonly live: LiveState | undefined;
+}
+/** Every conversation of a session, by id. Immutable: a change makes a new one that shares what did not change. */
+export interface SessionView {
+	readonly seq: number;
+	readonly conversations: ReadonlyMap<number, ConversationState>;
+}
+export interface SessionWatch {
+	/** The session as of the last change told. */
+	readonly value: SessionView;
+	stop(): void;
+}
+
+/** A session's view while someone watches it here, one for all of them. */
+class Watcher {
+	readonly sessionId: string;
+	readonly listeners = new Set<() => void>();
+	readonly #pool: pg.Pool;
+	#storage: Promise<PgStorage> | undefined;
+	#work: Promise<void> = Promise.resolve();
+	#waiting = false;
+	view: SessionView = { seq: 0, conversations: new Map() };
+
+	constructor(pool: pg.Pool, sessionId: string) {
+		this.#pool = pool;
+		this.sessionId = sessionId;
+	}
+
+	/** Bring the view up to what is stored. Rejects if the database failed; the next call tries again. */
+	catchUp(): Promise<void> {
+		// One pass that has not started covers everyone who asks meanwhile.
+		if (this.#waiting) return this.#work;
+		this.#waiting = true;
+		this.#work = this.#work
+			.catch(() => {})
+			.then(() => {
+				this.#waiting = false;
+				return this.#read();
+			});
+		this.#work.catch(() => {});
+		return this.#work;
+	}
+
+	async #read(): Promise<void> {
+		const { sessionId } = this;
+		const after = this.view.seq;
+		const meta = await this.#pool.query<{ seq: string }>("SELECT next_seq - 1 AS seq FROM pw_meta WHERE session_id = $1", [sessionId]);
+		const newest = Number(meta.rows[0]?.seq ?? 0);
+		if (newest <= after) return;
+		const conversations = new Map(this.view.conversations);
+		const known = Math.max(0, ...conversations.keys());
+		const made = await this.#pool.query<{ record: string }>("SELECT record FROM pw_conversations WHERE session_id = $1 AND id > $2 ORDER BY id", [sessionId, known]);
+		for (const row of made.rows) {
+			const record = JSON.parse(row.record) as ConversationRecord;
+			const ownerTaskId = record.owner?.taskId;
+			conversations.set(record.id, { id: record.id, ownerTaskId, entries: [], live: undefined });
+		}
+		const entries = await this.#pool.query<{ record: string }>(
+			after === 0
+				? `SELECT e.record FROM pw_conversations c, LATERAL (
+						SELECT id, record FROM pw_entries WHERE session_id = c.session_id AND conversation_id = c.id AND commit_seq <= $3 ORDER BY id DESC LIMIT ${WINDOW}
+					) e WHERE c.session_id = $1 AND $2::bigint = 0 ORDER BY e.id`
+				: "SELECT record FROM pw_entries WHERE session_id = $1 AND commit_seq > $2 AND commit_seq <= $3 ORDER BY id",
+			[sessionId, after, newest],
+		);
+		const added = new Map<number, EntryRecord[]>();
+		for (const row of entries.rows) {
+			const entry = JSON.parse(row.record) as EntryRecord;
+			const list = added.get(entry.conversationId);
+			if (list === undefined) added.set(entry.conversationId, [entry]);
+			else list.push(entry);
+		}
+		for (const [id, list] of added) {
+			const conversation = conversations.get(id);
+			if (conversation !== undefined) conversations.set(id, { ...conversation, entries: [...conversation.entries, ...list].slice(-WINDOW) });
+		}
+		const changed = await this.#pool.query<{ id: string; owner_id: string }>(
+			`SELECT DISTINCT d.id, d.owner_id FROM pw_revisions r JOIN pw_documents d ON d.session_id = r.session_id AND d.id = r.document_id
+			 WHERE r.session_id = $1 AND r.seq > $2 AND r.seq <= $3 AND d.kind = 'pi.live' AND d.scope_kind = 'conversation' AND d.retired_at IS NULL`,
+			[sessionId, after, newest],
+		);
+		if (changed.rows.length > 0) {
+			const opening = (this.#storage ??= PgStorage.view(this.#pool, sessionId));
+			const storage = await opening.catch((error) => {
+				if (this.#storage === opening) this.#storage = undefined;
+				throw error;
+			});
+			for (const row of changed.rows) {
+				const conversation = conversations.get(Number(row.owner_id));
+				if (conversation === undefined) continue;
+				const live = (await storage.document(Number(row.id) as DocumentId, "current", context))?.value as LiveState | undefined;
+				conversations.set(conversation.id, { ...conversation, live });
+			}
+		}
+		this.view = { seq: newest, conversations };
+		for (const listener of [...this.listeners]) listener();
+	}
+}
+
 export interface FeedOptions {
 	readonly pool: pg.Pool;
 	readonly notifier: Notifier;
@@ -136,12 +246,15 @@ export interface FeedOptions {
 export class JournalFeed {
 	readonly #options: FeedOptions;
 	readonly #followers = new Map<string, Follower>();
+	readonly #watchers = new Map<string, Watcher>();
 	#sweep: NodeJS.Timeout | undefined;
 
 	constructor(options: FeedOptions) {
 		this.#options = options;
 		options.notifier.on(JOURNAL_CHANNEL, (payload) => {
-			void this.#followers.get(payload.slice(0, payload.lastIndexOf(":")))?.catchUp();
+			const sessionId = payload.slice(0, payload.lastIndexOf(":"));
+			void this.#followers.get(sessionId)?.catchUp();
+			this.#watchers.get(sessionId)?.catchUp().catch(() => {});
 		});
 		options.notifier.onReconnect(() => void this.#catchUpAll());
 	}
@@ -151,7 +264,7 @@ export class JournalFeed {
 	}
 
 	async #catchUpAll(): Promise<void> {
-		await Promise.all([...this.#followers.values()].map((follower) => follower.catchUp()));
+		await Promise.all([...this.#followers.values(), ...this.#watchers.values()].map((each) => each.catchUp().catch(() => {})));
 	}
 
 	/**
@@ -180,6 +293,27 @@ export class JournalFeed {
 		};
 	}
 
+	/** Every conversation of a session, kept up to date until `stop()`; `listener` is called after each change. */
+	async watch(sessionId: string, listener: () => void): Promise<SessionWatch> {
+		let watcher = this.#watchers.get(sessionId);
+		if (watcher === undefined) this.#watchers.set(sessionId, (watcher = new Watcher(this.#options.pool, sessionId)));
+		const watched = watcher;
+		// Its own function, so one listener given twice is two watches.
+		const tell = () => listener();
+		const stop = () => {
+			watched.listeners.delete(tell);
+			if (watched.listeners.size === 0 && this.#watchers.get(sessionId) === watched) this.#watchers.delete(sessionId);
+		};
+		watched.listeners.add(tell);
+		try {
+			await watched.catchUp();
+		} catch (error) {
+			stop();
+			throw error;
+		}
+		return { get value() { return watched.view; }, stop };
+	}
+
 	/** A session as stored now, read without claiming it. */
 	async snapshot(sessionId: string): Promise<Extract<FeedEvent, { type: "snapshot" }>> {
 		const followed = this.#followers.get(sessionId) ?? new Follower(this.#options.pool, sessionId);
@@ -189,5 +323,6 @@ export class JournalFeed {
 	close(): void {
 		clearInterval(this.#sweep);
 		this.#followers.clear();
+		this.#watchers.clear();
 	}
 }

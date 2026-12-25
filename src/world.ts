@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { type Blobs, postgresBlobs } from "./blobs.ts";
-import { type FeedEvent, JournalFeed, type Listener } from "./feed.ts";
-import { type AgentFactory, type Answer, ASK_KIND, CALLS_CHANNEL, DONE_CHANNEL, INPUT_KIND, SessionHost } from "./host.ts";
+import { type FeedEvent, JournalFeed, type Listener, type SessionView, type SessionWatch } from "./feed.ts";
+import type { JsonValue } from "@earendil-works/chord/json";
+import { ABORT_KIND, type AgentFactory, type Answer, ASK_KIND, CALLS_CHANNEL, DONE_CHANNEL, INPUT_KIND, SessionHost } from "./host.ts";
 import { removeSchedule, type Schedule, setSchedule } from "./schedules.ts";
 import { Notifier } from "./notify.ts";
 import type { Sandboxes } from "./sandbox.ts";
@@ -57,14 +58,26 @@ export class CallTimeout extends Error {
 	}
 }
 
+/** Where to write: a pool, or a client with the caller's transaction open. */
+export type Sql = Pick<pg.ClientBase, "query">;
+
 /** A session, from any server. Holding one costs nothing: it is its id. */
 export interface Session {
 	readonly id: string;
 	/**
 	 * Hand an input to the session's root conversation. Resolves once it is stored; the server that holds the
 	 * session (or claims it now) submits it. A repeat with the same `requestId` is admitted once.
+	 *
+	 * `on` stores it on the caller's own transaction: the input exists once that commits, together with whatever else
+	 * the caller wrote, and not at all if it rolls back. `data` is handed to the agent's `onInput` with the input.
 	 */
-	send(content: string, options?: { requestId?: string }): Promise<void>;
+	send(content: string, options?: { requestId?: string; data?: JsonValue; on?: Sql }): Promise<void>;
+	/**
+	 * Stop what the session is doing: its run, that run's tools and child conversations, and the inputs queued behind
+	 * it. Resolves once it is idle; the inputs settle `unanswered` with reason `aborted`. Inputs sent before this are
+	 * stopped too, ones sent after it are not.
+	 */
+	abort(options?: { timeoutMs?: number }): Promise<void>;
 	/**
 	 * Run one of the agent's actions next to the session's Harness, wherever that is, and wait for its result.
 	 * A repeat with the same `requestId` gets the first call's result.
@@ -79,6 +92,12 @@ export interface Session {
 	ask(content: string, options?: { requestId?: string; timeoutMs?: number }): Promise<Answer>;
 	/** A snapshot of the session, then every change to it, in order. Returns the function that stops it. */
 	follow(listener: Listener): Promise<() => void>;
+	/**
+	 * Every conversation of the session, child ones included, kept up to date while watched: its newest entries whole
+	 * and what it is generating. `listener` is called after each change; `value` is the view then. For an app that
+	 * shows more than the main transcript, such as the thinking of a helper.
+	 */
+	watch(listener: () => void): Promise<SessionWatch>;
 	/** The root conversation as stored now. */
 	transcript(): Promise<TranscriptLine[]>;
 	info(): Promise<SessionInfo | undefined>;
@@ -167,9 +186,9 @@ export class World {
 		 * Make a session of `agent`, or get the one with this `id`: making it twice is harmless, so an id derived from
 		 * the caller's own record (a task, a thread) needs no lookup first. Without an id it gets a new one.
 		 */
-		create: async (agent: string, options: { id?: string } = {}): Promise<Session> => {
+		create: async (agent: string, options: { id?: string; /** The caller's own transaction to make it in. */ on?: Sql } = {}): Promise<Session> => {
 			const id = options.id ?? randomUUID();
-			const row = await this.pool.query<{ agent: string }>(
+			const row = await (options.on ?? this.pool).query<{ agent: string }>(
 				`INSERT INTO pw_sessions (session_id, agent) VALUES ($1, $2)
 				 ON CONFLICT (session_id) DO UPDATE SET agent = pw_sessions.agent RETURNING agent`,
 				[id, agent],
@@ -189,13 +208,18 @@ export class World {
 		},
 		get: (id: string): Session => ({
 			id,
-			send: (content, options) => this.#send(id, content, options?.requestId ?? randomUUID()),
+			send: async (content, options) => {
+				const input = options?.data === undefined ? content : { content, data: options.data };
+				await this.#store(id, INPUT_KIND, input, options?.requestId ?? randomUUID(), options?.on);
+			},
+			abort: async (options) => void (await this.#call(id, ABORT_KIND, null, { timeoutMs: 60_000, ...options })),
 			call: (action, input, options) => {
 				if (action.startsWith("pw.")) throw new Error(`${action} is not an action`);
 				return this.#call(id, action, input, options);
 			},
 			ask: (content, options) => this.#call<Answer>(id, ASK_KIND, content, { timeoutMs: 600_000, ...options }),
 			follow: (listener) => this.#feed.follow(id, listener),
+			watch: (listener) => this.#feed.watch(id, listener),
 			transcript: async () => (await this.#feed.snapshot(id)).transcript,
 			info: () => this.#info(id),
 		}),
@@ -213,8 +237,8 @@ export class World {
 		remove: (id: string): Promise<void> => removeSchedule(this.pool, id),
 	};
 
-	async #store(sessionId: string, kind: string, input: unknown, requestId: string): Promise<string> {
-		const stored = await this.pool.query<{ id: string }>(
+	async #store(sessionId: string, kind: string, input: unknown, requestId: string, on?: Sql): Promise<string> {
+		const stored = await (on ?? this.pool).query<{ id: string }>(
 			`WITH new AS (
 				INSERT INTO pw_calls (session_id, request_id, kind, input)
 				SELECT $1, $2, $3, $4 WHERE EXISTS (SELECT 1 FROM pw_sessions WHERE session_id = $1)
@@ -225,12 +249,9 @@ export class World {
 		);
 		const id = stored.rows[0]?.id;
 		if (id === undefined) throw new Error(`No session ${sessionId}`);
-		this.#host?.kick();
+		// On the caller's transaction, its commit announces it.
+		if (on === undefined) this.#host?.kick();
 		return id;
-	}
-
-	async #send(sessionId: string, content: string, requestId: string): Promise<void> {
-		await this.#store(sessionId, INPUT_KIND, content, requestId);
 	}
 
 	async #call<T>(
@@ -300,4 +321,4 @@ export class World {
 }
 
 export const createWorld = (options: WorldOptions): World => new World(options);
-export type { Answer, FeedEvent, Schedule };
+export type { Answer, FeedEvent, Schedule, SessionView, SessionWatch };

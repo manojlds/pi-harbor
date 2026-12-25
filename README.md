@@ -122,6 +122,8 @@ partial answer every 100 ms, which is how finely a stream shows it (Durable's de
 - Effects: a tool moves a row of an app table and its session records it, together; the same key again is not run
   again; a failing app write changes nothing and the session goes on; a server that lost the session has its app
   write rolled back with its refused commit.
+- Turns: an input sent on a transaction that rolls back never existed; each input runs with its own model and tools;
+  an abort stops a hanging tool and the next input runs; a watch shows a helper's conversation.
 
 ## Scheduled actions
 
@@ -129,12 +131,27 @@ A schedule with `action: "<name>"` runs that action of the agent at each due tim
 input, instead of sending `content` to the model: for scheduled work that is the app's own code, such as making a card.
 The action's `requestId` is `schedule:<id>:<due time>`, for it to key what it does on.
 
+## An app's own turns
+
+What an app with its own tables needs to treat each of its threads as a session:
+
+- **`session.send(content, { on: sql, data, requestId })`** stores the input on the caller's open transaction, so
+  "the task is running" and the input that runs it are one write. `sessions.create(agent, { id, on: sql })` too.
+- **`onInput(tx, { root, data, requestId })`** on the agent's definition runs in the commit that admits the input,
+  once per input: set the run's model, effort and tools with Pi Durable's `configure(tx, root.id, ...)`. An error
+  from it settles the input `unanswered` with reason `refused`.
+- **`session.abort()`** stops the run, its tools, its child conversations and the inputs queued behind it.
+- **`held.commit(api, (tx, also) => ...)`**, on what an agent's factory gets, is a commit of the session that carries
+  the app's SQL: `also(run, stored)` runs in the same Postgres transaction. The transcript shows nothing of it.
+- **`session.watch(listener)`** keeps every conversation of the session, child ones included, up to date: the newest
+  100 entries whole and what is being generated. `follow()` stays the plain stream of the main one.
+
 ## When a run ends
 
 `onSettled(context, outcome)` on an agent's definition is called on the server holding the session when the run of
 an input sent with `send()` (or by a schedule) has ended: `{ status: "done", text }`, or
-`{ status: "unanswered", reason }` for a failed model request, an abort or a turn limit (`maxTurns` on the
-definition). It is for what the app must do when work stops without the agent saying so, and runs at least once: the
+`{ status: "unanswered", reason, detail }` for a failed model request, an abort or a turn limit (`maxTurns` on the
+definition). `entry` on an answered outcome is the answer as the transcript has it. It is for what the app must do when work stops without the agent saying so, and runs at least once: the
 input's row stays in `pw_calls` until it has returned, so a server that dies first leaves it to the next owner. A
 transcript line of a failed model request ends in `[failed: <the provider's message>]`.
 
