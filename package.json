@@ -1,6 +1,6 @@
 {
 	"name": "pi-harbor",
-	"version": "0.9.1",
+	"version": "0.10.0",
 	"packageManager": "pnpm@12.10.1",
 	"type": "module",
 	"description": "Pi Durable sessions in one Postgres, driven by any number of servers",
