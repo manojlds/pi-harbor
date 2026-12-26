@@ -108,9 +108,9 @@ export interface Session {
 	/**
 	 * Stop what the session is doing: its run, that run's tools and child conversations, and the inputs queued behind
 	 * it. Resolves once it is idle; the inputs settle `unanswered` with reason `aborted`. Inputs sent before this are
-	 * stopped too, ones sent after it are not.
+	 * stopped too, ones sent after it are not. A repeat with the same `requestId` stops once.
 	 */
-	abort(options?: { timeoutMs?: number }): Promise<void>;
+	abort(options?: { requestId?: string; timeoutMs?: number }): Promise<void>;
 	/**
 	 * Run one of the agent's actions next to the session's Harness, wherever that is, and wait for its result.
 	 * A repeat with the same `requestId` gets the first call's result.
@@ -156,6 +156,7 @@ export class Harbor {
 	readonly #notifier: Notifier;
 	readonly #feed: JournalFeed;
 	readonly #waiting = new Map<string, Set<() => void>>();
+	readonly #work = new Set<() => void>();
 	#host: SessionHost | undefined;
 	#pruning: NodeJS.Timeout | undefined;
 
@@ -173,7 +174,10 @@ export class Harbor {
 		this.blobs = options.blobs ?? postgresBlobs(this.pool);
 		this.#notifier = new Notifier(options.connectionString, options.log);
 		this.#feed = new JournalFeed({ pool: this.pool, notifier: this.#notifier });
-		this.#notifier.on(CALLS_CHANNEL, () => this.#host?.kick());
+		this.#notifier.on(CALLS_CHANNEL, () => {
+			this.#host?.kick();
+			for (const listener of this.#work) listener();
+		});
 		this.#notifier.on(DONE_CHANNEL, (id) => this.#wake(id));
 		this.#notifier.onReconnect(() => {
 			this.#host?.kick();
@@ -201,8 +205,11 @@ export class Harbor {
 		return spentIn(this.pool, options.days, options.user);
 	}
 
-	/** Make the tables if needed, and start running sessions and hearing changes. */
-	async start(): Promise<void> {
+	/**
+	 * Make the tables if needed, and start running sessions and hearing changes. With `claim: false` this server takes up
+	 * no session by itself, only those it is told to `run()`.
+	 */
+	async start(options: { readonly claim?: boolean } = {}): Promise<void> {
 		await migrate(this.pool);
 		if (this.#options.sole) await this.pool.query("UPDATE ph_sessions SET lease_until = NULL, owner = NULL WHERE agent = ANY($1) AND owner IS NOT NULL", [[...this.#agents.keys()]]);
 		await this.#notifier.start();
@@ -211,6 +218,7 @@ export class Harbor {
 			pool: this.pool,
 			owner: this.owner,
 			agents: this.#agents,
+			claim: options.claim,
 			leaseMs: this.#options.leaseMs,
 			pollMs: this.#options.pollMs,
 			idleMs: this.#options.idleMs,
@@ -242,6 +250,32 @@ export class Harbor {
 		this.#feed.close();
 		await this.#notifier.close();
 		await this.pool.end();
+	}
+
+	/**
+	 * Run this one session here until it has nothing left to do, this server stops or `signal` fires, or it is deleted.
+	 * For a scheduler of your own, such as `pi-harbor/temporal`: `waiting()` says which sessions to run.
+	 */
+	run(sessionId: string, options: { readonly signal?: AbortSignal } = {}): Promise<"idle" | "stopped" | "gone"> {
+		if (this.#host === undefined) throw new Error("The harbor is not started");
+		return this.#host.run(sessionId, options.signal);
+	}
+
+	/** Sessions of these agents that have work and are on no server, but for `except`. `epoch` is another each time a server takes one up. */
+	async waiting(agents: readonly string[], options: { readonly limit?: number; readonly except?: readonly { readonly id: string; readonly epoch: number }[] } = {}): Promise<{ id: string; agent: string; epoch: number }[]> {
+		const { limit = 100, except = [] } = options;
+		const found = await this.pool.query<{ session_id: string; agent: string; epoch: string }>(
+			`SELECT c.session_id, c.agent, c.epoch FROM ph_sessions c
+			 WHERE c.agent = ANY($1) AND ${WAITING} AND NOT EXISTS (SELECT 1 FROM unnest($3::text[], $4::bigint[]) AS x(id, epoch) WHERE x.id = c.session_id AND x.epoch = c.epoch) LIMIT $2`,
+			[agents, limit, except.map((each) => each.id), except.map((each) => each.epoch)],
+		);
+		return found.rows.map((row) => ({ id: row.session_id, agent: row.agent, epoch: Number(row.epoch) }));
+	}
+
+	/** Called when a session may have got work, but not for every one: ask `waiting()` now and then as well. Returns the function that stops it. */
+	onWork(listener: () => void): () => void {
+		this.#work.add(listener);
+		return () => void this.#work.delete(listener);
 	}
 
 	readonly sessions = {

@@ -1,4 +1,5 @@
-# Neither is needed: both packages work without their install scripts.
+# None is needed: the packages work without their install scripts.
 allowBuilds:
+  '@swc/core': false
   esbuild: false
   protobufjs: false

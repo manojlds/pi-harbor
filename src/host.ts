@@ -169,6 +169,8 @@ export interface HostOptions {
 	readonly idleMs?: number;
 	/** The most sessions held here at once. Default: no limit. */
 	readonly maxSessions?: number;
+	/** False: it takes up no session by itself, only those `run()` names. Default true. */
+	readonly claim?: boolean;
 	/** At most this many sessions claimed per pass. Default 20. */
 	readonly claimBatch?: number;
 	readonly log?: (event: string, fields: Record<string, unknown>) => void;
@@ -231,6 +233,10 @@ export class SessionHost {
 	readonly #pollMs: number;
 	readonly #idleMs: number;
 	readonly #held = new Map<string, Held>();
+	/** The sessions `run()` holds here: called once each is let go. */
+	readonly #runs = new Map<string, () => void>();
+	/** What `run()` is opening. */
+	readonly #opening = new Set<Promise<unknown>>();
 	readonly #sizes: ModelSizes;
 	#timer: NodeJS.Timeout | undefined;
 	#pass: Promise<void> | undefined;
@@ -279,7 +285,7 @@ export class SessionHost {
 		if (options.drainMs !== undefined && options.drainMs > 0 && !this.#stopped) await this.#drain(options.drainMs);
 		this.#stopped = true;
 		clearInterval(this.#timer);
-		await this.#pass;
+		await Promise.all([this.#pass, ...this.#opening]);
 		await Promise.all([...this.#held.values()].map((held) => this.#release(held, "stopped")));
 	}
 
@@ -288,7 +294,7 @@ export class SessionHost {
 		const deadline = Date.now() + ms;
 		this.#draining = true;
 		for (const held of this.#held.values()) held.gate.close();
-		await this.#pass; // it may be opening more
+		await Promise.all([this.#pass, ...this.#opening]); // they may be opening more
 		while (this.#held.size > 0 && Date.now() < deadline) {
 			await Promise.all(
 				[...this.#held.values()].map(async (held) => {
@@ -321,7 +327,7 @@ export class SessionHost {
 		await this.#renew();
 		// Said again until it is stored: others claim a dead server's sessions by it.
 		for (const held of this.#held.values()) if (held.unsaid) this.#onWake(held, held.harness.wake());
-		if (!this.#draining) await this.#claim();
+		if (!this.#draining && this.#options.claim !== false) await this.#claim();
 		await this.#queueCalls();
 		if (this.#draining) return;
 		await this.#evictIdle();
@@ -369,7 +375,54 @@ export class SessionHost {
 		await Promise.all(claimed.rows.map((row) => this.#open(row.session_id, row.agent, Number(row.epoch))));
 	}
 
-	async #open(sessionId: string, agentName: string, epoch: number): Promise<void> {
+	/**
+	 * Take up this one session and hold it until it has nothing left to do (`idle`), this server stops or `signal` fires
+	 * (`stopped`), or it is deleted (`gone`). If another server has it, this waits. One that waits for others is idle: call
+	 * this again when it has work. For whoever decides elsewhere where sessions run.
+	 */
+	async run(sessionId: string, signal?: AbortSignal): Promise<"idle" | "stopped" | "gone"> {
+		if (this.#runs.has(sessionId)) throw new Error(`Session ${sessionId} is being run here`);
+		for (;;) {
+			if (this.#stopped || this.#draining || signal?.aborted) return "stopped";
+			const claim = this.#options.pool.query<{ agent: string; epoch: string }>(
+				`UPDATE ph_sessions s SET owner = $1, epoch = s.epoch + 1, lease_until = now() + $2 * interval '1 millisecond'
+				 WHERE s.session_id IN (SELECT c.session_id FROM ph_sessions c WHERE c.session_id = $3 AND c.agent = ANY($4) AND ${WAITING} FOR UPDATE)
+				 RETURNING s.agent, s.epoch`,
+				[this.owner, this.#leaseMs, sessionId, [...this.#options.agents.keys()]],
+			);
+			const left = new Promise<void>((resolve) => this.#runs.set(sessionId, resolve));
+			const opening = claim.then(async ({ rows: [row] }) => row && { failed: await this.#open(sessionId, row.agent, Number(row.epoch)) });
+			this.#opening.add(opening);
+			try {
+				const opened = await opening;
+				if (opened !== undefined) {
+					if (opened.failed !== undefined) throw opened.failed;
+					const release = () => {
+						const held = this.#held.get(sessionId);
+						if (held !== undefined) void this.#release(held, "stopped");
+					};
+					if (signal?.aborted) release();
+					signal?.addEventListener("abort", release, { once: true });
+					this.kick();
+					await left;
+					signal?.removeEventListener("abort", release);
+					continue; // something may have come for it meanwhile
+				}
+			} finally {
+				this.#opening.delete(opening);
+				this.#runs.delete(sessionId);
+			}
+			const found = await this.#options.pool.query<{ agent: string; taken: boolean }>("SELECT agent, owner IS NOT NULL AND lease_until >= now() AS taken FROM ph_sessions WHERE session_id = $1", [sessionId]);
+			const [there] = found.rows;
+			if (there === undefined) return "gone";
+			if (!this.#options.agents.has(there.agent)) throw new Error(`Agent ${there.agent} is not defined here`);
+			if (!there.taken) return "idle";
+			await new Promise((resolve) => setTimeout(resolve, this.#pollMs));
+		}
+	}
+
+	/** Returns the error that kept it from opening. */
+	async #open(sessionId: string, agentName: string, epoch: number): Promise<unknown> {
 		try {
 			const factory = this.#options.agents.get(agentName);
 			if (factory === undefined) throw new Error(`Agent ${agentName} is not defined here`);
@@ -444,9 +497,11 @@ export class SessionHost {
 			this.#onWake(held, harness.wake());
 			harness.resume(); // work a dead server left, and due sleeps
 			this.#log("claimed", { session: sessionId, epoch, seq: storage.lastSeq });
+			return undefined;
 		} catch (error) {
 			// The claim stays until its lease runs out; then anyone, this server included, tries again.
 			this.#log("open_failed", { session: sessionId, error: String(error) });
+			return error;
 		}
 	}
 
@@ -455,6 +510,7 @@ export class SessionHost {
 		held.alarm?.();
 		if (this.#held.get(held.sessionId) !== held) return Promise.resolve();
 		this.#held.delete(held.sessionId);
+		if (why === "lost") this.#runs.get(held.sessionId)?.();
 		return Promise.resolve()
 			.then(() => held.agent.dispose?.(why))
 			.catch((error) => this.#log("dispose_failed", { session: held.sessionId, error: String(error) }));
@@ -683,8 +739,9 @@ export class SessionHost {
 		const crowded =
 			this.#room() <= 0 &&
 			(await this.#options.pool.query(`SELECT 1 FROM ph_sessions c WHERE c.agent = ANY($1) AND ${WAITING} LIMIT 1`, [[...this.#options.agents.keys()]])).rows.length > 0;
-		const after = crowded ? 0 : this.#idleMs;
-		const idle = (held: Held) => !held.wake.active && held.queued.size === 0 && Date.now() - held.busyAt >= after;
+		// Whoever runs one session waits for it to end.
+		const after = (held: Held) => (crowded ? 0 : this.#runs.has(held.sessionId) ? Math.min(200, this.#idleMs) : this.#idleMs);
+		const idle = (held: Held) => !held.wake.active && held.queued.size === 0 && Date.now() - held.busyAt >= after(held);
 		for (const held of [...this.#held.values()]) {
 			if (!idle(held)) continue;
 			await this.#cancelStray(held);
@@ -732,6 +789,7 @@ export class SessionHost {
 			)
 			.catch(() => {});
 		this.#log("released", { session: held.sessionId });
+		this.#runs.get(held.sessionId)?.();
 	}
 
 	#log(event: string, fields: Record<string, unknown>): void {

@@ -12,7 +12,7 @@ const directory = mkdtempSync(join(tmpdir(), "pi-harbor-smoke-"));
 const run = (command: string, ...args: string[]) => execFileSync(command, args, { cwd: directory, stdio: "inherit" });
 try {
 	writeFileSync(join(directory, "package.json"), JSON.stringify({ name: "smoke", private: true, type: "module" }));
-	run("npm", "install", "--no-audit", "--no-fund", "--ignore-scripts", tarball, `@modelcontextprotocol/server@${own.devDependencies["@modelcontextprotocol/server"]}`, `typescript@${own.devDependencies.typescript}`, `@types/node@${own.devDependencies["@types/node"]}`, `@types/pg@${own.devDependencies["@types/pg"]}`);
+	run("npm", "install", "--no-audit", "--no-fund", "--ignore-scripts", tarball, `@modelcontextprotocol/server@${own.devDependencies["@modelcontextprotocol/server"]}`, ...["activity", "client", "worker", "workflow"].map((name) => `@temporalio/${name}@${own.devDependencies[`@temporalio/${name}`]}`), `typescript@${own.devDependencies.typescript}`, `@types/node@${own.devDependencies["@types/node"]}`, `@types/pg@${own.devDependencies["@types/pg"]}`);
 	writeFileSync(join(directory, "load.mjs"), `${entries.map((entry) => `await import(${JSON.stringify(entry)});`).join("\n")}
 const { createHarbor } = await import("pi-harbor");
 if (typeof createHarbor !== "function") throw new Error("createHarbor is missing");
@@ -26,6 +26,14 @@ export const session: Promise<Session> = harbor.sessions.create("agent");
 harbor.sessions.nothing();\n`);
 	run("npx", "tsc", "--noEmit", "--strict", "--skipLibCheck", "--target", "es2024", "--module", "nodenext", "--types", "node", "use.ts");
 	console.log("types resolve");
+
+	// The worker's workflow is bundled from the installed package.
+	writeFileSync(join(directory, "bundle.mjs"), `import { bundleWorkflowCode } from "@temporalio/worker";
+import { fileURLToPath } from "node:url";
+const { code } = await bundleWorkflowCode({ workflowsPath: fileURLToPath(new URL("./workflow.js", import.meta.resolve("pi-harbor/temporal/worker"))), logger: { log() {}, trace() {}, debug() {}, info() {}, warn: console.warn, error: console.error } });
+if (!code.includes("harborSession")) throw new Error("the workflow is not in the bundle");
+console.log("the Temporal workflow bundles");\n`);
+	run("node", "bundle.mjs");
 
 	// The installed command, with an agent of the project's own, if there is a database to try it on.
 	if (process.env.SMOKE_DATABASE_URL !== undefined) {

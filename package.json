@@ -47,7 +47,11 @@
 		"@earendil-works/pi-durable": "1.11.0",
 		"@earendil-works/pi-env": "1.11.0",
 		"@earendil-works/pi-schema": "1.11.0",
-		"@modelcontextprotocol/server": "^2.6.0"
+		"@modelcontextprotocol/server": "^2.6.0",
+		"@temporalio/activity": "^1.28.0",
+		"@temporalio/client": "^1.28.0",
+		"@temporalio/worker": "^1.28.0",
+		"@temporalio/workflow": "^1.28.0"
 	},
 	"devDependencies": {
 		"@earendil-works/chord": "1.11.0",
@@ -58,6 +62,11 @@
 		"@earendil-works/pi-schema": "1.11.0",
 		"@modelcontextprotocol/client": "2.6.0",
 		"@modelcontextprotocol/server": "2.6.0",
+		"@temporalio/activity": "1.28.0",
+		"@temporalio/client": "1.28.0",
+		"@temporalio/testing": "1.28.0",
+		"@temporalio/worker": "1.28.0",
+		"@temporalio/workflow": "1.28.0",
 		"@types/node": "^24.0.0",
 		"@types/pg": "^8.11.0",
 		"typescript": "^5.9.0",
@@ -81,7 +90,9 @@
 		"./workflows": "./src/workflows.ts",
 		"./chat": "./src/chat.ts",
 		"./chat/client": "./src/chat-client.ts",
-		"./dev": "./src/dev/server.ts"
+		"./dev": "./src/dev/server.ts",
+		"./temporal": "./src/temporal/dispatcher.ts",
+		"./temporal/worker": "./src/temporal/worker.ts"
 	},
 	"publishConfig": {
 		"access": "public",
@@ -157,11 +168,31 @@
 			"./dev": {
 				"types": "./dist/dev/server.d.ts",
 				"default": "./dist/dev/server.js"
+			},
+			"./temporal": {
+				"types": "./dist/temporal/dispatcher.d.ts",
+				"default": "./dist/temporal/dispatcher.js"
+			},
+			"./temporal/worker": {
+				"types": "./dist/temporal/worker.d.ts",
+				"default": "./dist/temporal/worker.js"
 			}
 		}
 	},
 	"peerDependenciesMeta": {
 		"@modelcontextprotocol/server": {
+			"optional": true
+		},
+		"@temporalio/activity": {
+			"optional": true
+		},
+		"@temporalio/client": {
+			"optional": true
+		},
+		"@temporalio/worker": {
+			"optional": true
+		},
+		"@temporalio/workflow": {
 			"optional": true
 		}
 	}

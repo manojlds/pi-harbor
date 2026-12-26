@@ -314,6 +314,46 @@ process.once("SIGTERM", () => void harbor.stop({ drainMs: 600_000 }).then(() => 
 - A session cut off by crashes five times in the same step fails (Pi Durable's `restartLimit`); a drained stop does not count.
 - `scripts/soak.ts` tries it: long agents while task servers are redeployed and killed and chats are timed.
 
+## Temporal workers
+
+If you run [Temporal](https://temporal.io), its workers can take the place of task servers. Your code stays the same: agents,
+tools, chats, approvals and limits work as before.
+
+```sh
+npm install @temporalio/client @temporalio/worker @temporalio/workflow @temporalio/activity
+```
+
+```ts
+// chat servers: define the chat agent, and give the others to Temporal
+import { startTemporalDispatcher } from "pi-harbor/temporal";
+await harbor.start();
+const dispatcher = startTemporalDispatcher(harbor, { client, taskQueue: "agents", agents: ["lead", "researcher"] });
+
+// workers: define those agents
+import { createTemporalWorker } from "pi-harbor/temporal/worker";
+harbor.defineAgent("lead", ...);
+harbor.defineAgent("researcher", ...);
+const worker = await createTemporalWorker(harbor, { connection, taskQueue: "agents", maxSessions: 10 }); // starts the harbor
+await worker.run(); // until SIGTERM
+```
+
+- **Temporal decides where and when** a session runs, sees that a worker died and tries again. **Postgres keeps the session**
+  as always: Temporal gets its id and the agent's name, nothing anyone said. A run that moves goes on at the step it was at.
+- Each piece of work is one workflow, `pi-harbor:<session id>`, with one activity. An agent that waits for others or for
+  people has no workflow meanwhile, and gets another when it goes on.
+- **Cancelling** a workflow in Temporal stops the agent. Terminating it does not: its session still has work, and gets
+  another workflow.
+- A worker told to stop hands its sessions over between two steps, within `drainMs`. A killed one is noticed after
+  `heartbeatMs` (15 s).
+- If Temporal is down, work waits in Postgres. Start the dispatcher on every server that is always up: a session has one
+  workflow at a time however many there are.
+- Scale the workers by the backlog of the task queue. `atOnce` and `spending` hold here too: give the workers and the
+  servers the same.
+
+Without Temporal, [task servers](#chat-servers-and-task-servers) do the same with Postgres alone. Choose Temporal if you have it
+already, or want its UI, its worker scaling and one place for this and your other workflows. For a scheduler of your own there
+are `harbor.start({ claim: false })`, `harbor.waiting()` and `harbor.run()`.
+
 ## How many at once
 
 ```ts
