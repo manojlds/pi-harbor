@@ -3,7 +3,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { createRegistry } from "@earendil-works/pi-durable";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { defineChatAgents } from "../example/agents.ts";
+import { defineAgents } from "../example/agents.ts";
 import { createChatEndpoint } from "../src/chat.ts";
 import { type ChatState, createChatClient } from "../src/chat-client.ts";
 import { applyPatch, patchOf } from "../src/chat-state.ts";
@@ -25,7 +25,7 @@ async function until<T>(what: string, check: () => Promise<T | undefined | false
 }
 beforeAll(async () => {
 	agents = createHarbor({ connectionString: DATABASE_URL, name: "usage-agents", pollMs: 50, idleMs: 300 });
-	defineChatAgents(agents, { prefix: PREFIX, tokensPerSecond: 0 });
+	defineAgents(agents, { prefix: PREFIX, tokensPerSecond: 0 });
 	agents.defineAgent(`${PREFIX}compacting`, () => {
 		const faux = fauxProvider({ provider: "faux", api: `faux-${PREFIX}`, models: [{ id: "m" }] });
 		faux.setResponses(Array.from({ length: 20 }, (_, index) => fauxAssistantMessage(`answer ${index}`)));

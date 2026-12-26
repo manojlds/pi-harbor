@@ -5,7 +5,7 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 import { createRegistry } from "@earendil-works/pi-durable";
 import { createCodingTools } from "@earendil-works/pi-durable/tools";
 import { afterAll, describe, expect, it } from "vitest";
-import { textOf } from "../example/agent.ts";
+import { textOf } from "./demo-agent.ts";
 import { createHarbor, dockerSandboxes, type Harbor } from "../src/index.ts";
 import { DATABASE_URL, newSessionId } from "./helpers.ts";
 

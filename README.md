@@ -49,7 +49,7 @@ harbor.defineAgent("worker", (session) => ({
 }));
 ```
 
-The example and the tests use a scripted model (pi-ai's faux provider), so nothing here makes a paid call.
+The example, unless told otherwise, and the tests use a scripted model (pi-ai's faux provider), so nothing here makes a paid call.
 
 ## Install
 
@@ -92,7 +92,9 @@ each agent cost and how full its context is. `pi-harbor --help` has the options.
 
 It is for development: it has no sign-in and listens on this machine only. Give it a database of its own. On that of a
 running app it would also work on the app's sessions of agents with the same names. For users, build your page on
-[the chat endpoint](#chats-over-http). `pnpm run dev` in this repository runs it with the agents of `example/agents.ts`.
+[the chat endpoint](#chats-over-http). `pnpm run dev` in this repository runs it with the agents of
+[`example/agents.ts`](example/agents.ts), and [`example/`](example/README.md) is a whole app: a chat server, and agents on
+Temporal workers.
 
 ## Run
 
@@ -101,8 +103,8 @@ pnpm install --ignore-scripts
 pnpm run db:up                         # a throwaway Postgres on 127.0.0.1:55450, data in memory
 pnpm test
 
-PORT=4001 NAME=a node example/server.ts &  # as many servers as you like
-PORT=4002 NAME=b node example/server.ts &
+PORT=4001 NAME=a node test/demo-server.ts &  # as many servers as you like
+PORT=4002 NAME=b node test/demo-server.ts &
 curl -X POST localhost:4001/sessions/s1/messages -d '{"content":"wait 20","requestId":"r1"}'
 curl localhost:4002/sessions/s1        # transcript and owner, from any server
 curl -N localhost:4002/sessions/s1/stream   # the same live, as server-sent events
@@ -144,8 +146,8 @@ partial answer every 100 ms, which is how finely a stream shows it (Durable's de
   changed. It keeps nothing of the session but the seq its clients were told up to.
 - **`src/tasks.ts`**: tasks are rows of `ph_work`. Ending one and storing the call that wakes who waits (`ph.signal`)
   are one statement; the server holding that session, or the next to claim it, delivers it to the sleeping tool call.
-- **`example/server.ts`**: an HTTP server on the API. **`example/agent.ts`**: the scripted model, a slow `wait`
-  tool, and two actions.
+- **`test/demo-server.ts`**: an HTTP server on the API. **`test/demo-agent.ts`**: a scripted model, a slow `wait` tool, and
+  two actions.
 
 ## What the tests show (pi-durable 1.11.0, Postgres 17)
 
@@ -246,6 +248,26 @@ execute: async (args, api, context) => {
   what arrives later goes to its session only.
 - pi-harbor does not check who approves or completes: the app must, before it calls.
 
+## Agents the model makes up
+
+```ts
+import { createAgentTool, dynamicAgent } from "pi-harbor";
+
+// Once: what such agents run on, and which tools they may be given.
+const specialist = dynamicAgent({ name: "specialist", models, model, tools: [search, readPage], maxTurns: 20 });
+harbor.defineAgent(specialist.name, specialist.definition, { on: "workers" });
+
+// In the tools of an agent that may make some up:
+createAgentTool(session, specialist, { background: "always" });
+```
+
+- The model writes a name, instructions and a task, and picks from `tools`. That is stored with the task as data, so any
+  server or worker that defines `specialist` runs it: nothing is deployed for a new one.
+- It gets only the tools that were picked, and cannot make up others. `instructions` on `dynamicAgent` are told to all of
+  them first, and `extensions` can hold calls back for approval.
+- `workflows(session, { agents, dynamic: specialist })` lets scripts do it: `tools.run_agent({ instructions, tools, task })`.
+- One lives for its task. To use the same again, the model describes it again.
+
 ## Workflows the model writes
 
 With `workflows` from `pi-harbor/workflows` an agent handles work of several parts by writing a script: which agents to
@@ -283,23 +305,28 @@ text(await tools.run_agent({ agent: "researcher", task: `Make a table in ${unit}
 
 ## Chat servers and task servers
 
-A server runs only the agents it defines, so long work can have servers of its own, on the same Postgres:
+Long work can have servers of its own, on the same Postgres. Define the agents once, for all of them:
 
 ```ts
+// harbor.ts, used by every process
+export function openHarbor(name: string) {
+	const harbor = createHarbor({ connectionString, name, maxSessions: 10 });
+	harbor.defineAgent("chat", (session) => ({ ... }));  // with delegateTool(session, { agents: { lead: "..." }, background: "always" })
+	harbor.defineAgent("lead", (session) => ({ ... }), { on: "workers" });
+	harbor.defineAgent("researcher", (session) => ({ ... }), { on: "workers" });
+	return harbor;
+}
+
 // chat servers: small, always up
-harbor.defineAgent("chat", (session) => {
-	const registry = createRegistry();
-	registry.install(defineExtension({ name: "work", tools: [delegateTool(session, { agents: { lead: "Handles long or many-part work" }, background: "always" })] }));
-	return { models, registry, model };
-});
+await openHarbor("chat-1").start({ only: "server" });
 
 // task servers: as many as there is work
-const harbor = createHarbor({ connectionString, name, maxSessions: 10 });
-harbor.defineAgent("lead", ...);       // with workflows(session, { agents: { researcher: "..." } })
-harbor.defineAgent("researcher", ...);
-await harbor.start();
+const harbor = openHarbor("task-1");
+await harbor.start({ only: "workers" });
 process.once("SIGTERM", () => void harbor.stop({ drainMs: 600_000 }).then(() => process.exit(0)));
 ```
+
+`start()` alone runs them all, for development or one server.
 
 - Give `workflows` to an agent of the task servers, not to the chat agent: a script runs in the session of the agent that
   wrote it, and keeps that agent's turn open until it ends.
@@ -324,18 +351,19 @@ npm install @temporalio/client @temporalio/worker @temporalio/workflow @temporal
 ```
 
 ```ts
-// chat servers: define the chat agent, and give the others to Temporal
+// server.ts
 import { startTemporalDispatcher } from "pi-harbor/temporal";
+const harbor = openHarbor("chat-1");
+const dispatcher = startTemporalDispatcher(harbor, { client, taskQueue: "agents" }); // those `on: "workers"` go to Temporal
 await harbor.start();
-const dispatcher = startTemporalDispatcher(harbor, { client, taskQueue: "agents", agents: ["lead", "researcher"] });
 
-// workers: define those agents
+// worker.ts: names no agent, they come with the harbor
 import { createTemporalWorker } from "pi-harbor/temporal/worker";
-harbor.defineAgent("lead", ...);
-harbor.defineAgent("researcher", ...);
-const worker = await createTemporalWorker(harbor, { connection, taskQueue: "agents", maxSessions: 10 }); // starts the harbor
+const worker = await createTemporalWorker(openHarbor("worker-1"), { connection, taskQueue: "agents" }); // starts the harbor
 await worker.run(); // until SIGTERM
 ```
+
+`openHarbor` is [the same as above](#chat-servers-and-task-servers). [`example/`](example/README.md) has all of it to run.
 
 - **Temporal decides where and when** a session runs, sees that a worker died and tries again. **Postgres keeps the session**
   as always: Temporal gets its id and the agent's name, nothing anyone said. A run that moves goes on at the step it was at.
@@ -352,7 +380,7 @@ await worker.run(); // until SIGTERM
 
 Without Temporal, [task servers](#chat-servers-and-task-servers) do the same with Postgres alone. Choose Temporal if you have it
 already, or want its UI, its worker scaling and one place for this and your other workflows. For a scheduler of your own there
-are `harbor.start({ claim: false })`, `harbor.waiting()` and `harbor.run()`.
+are `harbor.start({ only: "asked" })`, `harbor.waiting()` and `harbor.run()`.
 
 ## How many at once
 

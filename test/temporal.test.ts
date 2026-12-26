@@ -2,6 +2,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
+import { createChatClient } from "../src/chat-client.ts";
 import { createHarbor, type Harbor } from "../src/index.ts";
 import { startTemporalDispatcher } from "../src/temporal/dispatcher.ts";
 import { closeTestPool, DATABASE_URL, testPool } from "./helpers.ts";
@@ -153,9 +154,46 @@ it("keeps the work while Temporal cannot be reached, and gives it over after", {
 	}
 });
 
-it("refuses to dispatch an agent the same harbor would run", async () => {
-	const both = createHarbor({ connectionString: DATABASE_URL, name: "both" });
-	defineTaskAgents(both, PREFIX);
-	expect(() => startTemporalDispatcher(both, { client: temporal.client, taskQueue: "x", agents: [`${PREFIX}lead`] })).toThrow("would run it itself");
-	await both.pool.end();
+it("runs the example: one definition, a server that leaves its agents to workers, and one the model makes up", { timeout: 60_000 }, async () => {
+	// Of its own, as its agents have plain names.
+	const name = `example_${Date.now()}`;
+	const admin = await testPool();
+	await admin.query(`CREATE DATABASE ${name}`);
+	const url = Object.assign(new URL(DATABASE_URL), { pathname: `/${name}` }).href;
+	const env = { ...process.env, CHAT_MODEL: undefined, DATABASE_URL: url, TEMPORAL_ADDRESS: temporal.address, TEMPORAL_TASK_QUEUE: name, PORT: "0" };
+	const run = (file: string) => {
+		const child = spawn(process.execPath, [fileURLToPath(new URL(`../example/${file}`, import.meta.url))], { env, stdio: ["ignore", "pipe", "pipe"] });
+		let said = "";
+		for (const from of [child.stdout, child.stderr]) from.on("data", (chunk) => (said += chunk));
+		return { child, said: () => said };
+	};
+	const server = run("server.ts");
+	const view = createHarbor({ connectionString: url, name: "view" });
+	let worker: ReturnType<typeof run> | undefined;
+	try {
+		const page = await until("the server", async () => /Chat: (\S+)/.exec(server.said())?.[1]);
+		const client = createChatClient({ url: `${page}/chats` });
+		const { id } = await client.create({ content: "make Poet to write about harbors", agent: "assistant" });
+		const session = `chat-${id}`;
+		const task = await until("the poet", async () => (await view.tasks.list({ under: session }))[0]);
+		expect(task).toMatchObject({ agent: "specialist", label: "Poet", status: "working" });
+		// The server defines the specialist too, and leaves it to a worker.
+		await new Promise((resolve) => setTimeout(resolve, 1_000));
+		expect(await view.sessions.get(task.runsIn as string).transcript()).toEqual([]);
+		worker = run("worker.ts");
+		await until("its answer in the chat", async () => (await view.sessions.get(session).transcript()).some((line) => line.text?.includes("As asked: write about harbors")));
+		for (const { child } of [worker, server]) child.kill("SIGTERM");
+		expect(await Promise.all([exited(worker.child), exited(server.child)]), worker.said() + server.said()).toEqual([0, 0]);
+	} finally {
+		server.child.kill("SIGKILL");
+		worker?.child.kill("SIGKILL");
+		await view.pool.end();
+		await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);
+	}
+});
+
+it("needs agents on workers", () => {
+	const none = createHarbor({ connectionString: DATABASE_URL, name: "none" });
+	defineTaskAgents(none, PREFIX);
+	expect(() => startTemporalDispatcher(none, { client: temporal.client, taskQueue: "x" })).toThrow('on: "workers"');
 });

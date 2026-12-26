@@ -4,7 +4,7 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 import { createRegistry, defineExtension, defineTool, Harness } from "@earendil-works/pi-durable";
 import { obj, str } from "@earendil-works/pi-schema";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { textOf } from "../example/agent.ts";
+import { textOf } from "./demo-agent.ts";
 import { createHarbor, EFFECT_KIND, PgStorage, StorageFenced, type Harbor } from "../src/index.ts";
 import { closeTestPool, DATABASE_URL, newSessionId, testPool } from "./helpers.ts";
 

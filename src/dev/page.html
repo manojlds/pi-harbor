@@ -306,7 +306,7 @@
 		for (const node of old.values()) node.remove();
 	}
 
-	const FAILURES = { aborted: "Stopped.", model_error: "The model failed. Send your message again to retry.", turn_limit: "Stopped after the most steps one answer may take.", spending_limit: "Stopped: a spending limit is reached. Raise it to go on." };
+	const FAILURES = { aborted: "Stopped.", model_error: "The model failed. Send your message again to retry.", turn_limit: "Stopped after the most steps one answer may take.", no_model: "The model this conversation was begun with is not there any more. Start a new conversation.", spending_limit: "Stopped: a spending limit is reached. Raise it to go on." };
 
 	/** Whether the end is in view: then it stays so, whatever is added and however the window changes. */
 	let near = true;

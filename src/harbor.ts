@@ -157,6 +157,8 @@ export class Harbor {
 	readonly #feed: JournalFeed;
 	readonly #waiting = new Map<string, Set<() => void>>();
 	readonly #work = new Set<() => void>();
+	readonly #onWorkers = new Set<string>();
+	readonly #elsewhere = new Set<string>();
 	#host: SessionHost | undefined;
 	#pruning: NodeJS.Timeout | undefined;
 
@@ -188,11 +190,30 @@ export class Harbor {
 	/**
 	 * One kind of session this server can run: its definition, or a function that makes one per session. Define before
 	 * `start()`. A server claims only sessions of its agents.
+	 *
+	 * Define them in one place and call that in every process. `on: "workers"` marks one whose work is for workers when
+	 * there are any: `start({ only })` and `pi-harbor/temporal` go by it, and one server alone still runs them all.
 	 */
-	defineAgent(name: string, definition: AgentFactory): this {
+	defineAgent(name: string, definition: AgentFactory, options: { readonly on?: "server" | "workers" } = {}): this {
 		if (this.#host !== undefined) throw new Error("Define agents before start()");
 		this.#agents.set(name, definition);
+		if (options.on === "workers") this.#onWorkers.add(name);
+		else this.#onWorkers.delete(name);
 		return this;
+	}
+
+	/** The agents defined with `on: "workers"`. */
+	get workerAgents(): readonly string[] {
+		return [...this.#onWorkers];
+	}
+
+	/** Take up no more sessions of these agents here: someone else sees that they run. Returns the function that ends it. */
+	leave(agents: readonly string[]): () => void {
+		for (const agent of agents) this.#elsewhere.add(agent);
+		return () => {
+			for (const agent of agents) this.#elsewhere.delete(agent);
+			this.#host?.kick();
+		};
 	}
 
 	/** The agents this server defines. */
@@ -206,10 +227,12 @@ export class Harbor {
 	}
 
 	/**
-	 * Make the tables if needed, and start running sessions and hearing changes. With `claim: false` this server takes up
-	 * no session by itself, only those it is told to `run()`.
+	 * Make the tables if needed, and start running sessions and hearing changes. `only` says whose, so that servers and
+	 * workers can define the same agents: `server` those that are not `on: "workers"`, `workers` those that are, `asked`
+	 * none but the sessions it is told to `run()`. Default: all.
 	 */
-	async start(options: { readonly claim?: boolean } = {}): Promise<void> {
+	async start(options: { readonly only?: "server" | "workers" | "asked" } = {}): Promise<void> {
+		const { only } = options;
 		await migrate(this.pool);
 		if (this.#options.sole) await this.pool.query("UPDATE ph_sessions SET lease_until = NULL, owner = NULL WHERE agent = ANY($1) AND owner IS NOT NULL", [[...this.#agents.keys()]]);
 		await this.#notifier.start();
@@ -218,7 +241,7 @@ export class Harbor {
 			pool: this.pool,
 			owner: this.owner,
 			agents: this.#agents,
-			claim: options.claim,
+			claims: () => (only === "asked" ? [] : this.agents.filter((agent) => !this.#elsewhere.has(agent) && (only === undefined || (only === "workers") === this.#onWorkers.has(agent)))),
 			leaseMs: this.#options.leaseMs,
 			pollMs: this.#options.pollMs,
 			idleMs: this.#options.idleMs,

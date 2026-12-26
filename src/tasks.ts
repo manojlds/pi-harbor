@@ -430,6 +430,19 @@ export function heldTasks(sql: Pool, sessionId: string, limited = false): HeldTa
 /** The part of a held session that tools made here use. */
 type WithTasks = { readonly tasks: HeldTasks };
 
+/** What a tool that hands a task to an agent does: start it, and say so or wait for its answer. */
+export async function delegated(session: WithTasks, spec: AgentTask, who: string, background: boolean, timeoutMs: number | undefined, api: Waiter, context: Context): Promise<Park | { output: { type: "text"; text: string }[]; isError?: boolean }> {
+	if (background) {
+		await session.tasks.background(api, "background", spec);
+		return { output: [{ type: "text", text: `${who} is working on it in the background. Its answer will arrive as a message, which starts a new turn for you. If only that is left to wait for, end your turn now with a short word to the user: do not ask them anything, start the same work again, or do it yourself.` }] };
+	}
+	const ran = await session.tasks.run(api, { task: spec }, context, { timeoutMs });
+	if (ran.park !== undefined) return ran.park;
+	const outcome = ran.outcomes.task;
+	if (outcome.status === "done") return { output: [{ type: "text", text: outcome.text }] };
+	return { output: [{ type: "text", text: `${who} did not finish: ${outcome.reason ?? outcome.status}` }], isError: true };
+}
+
 /**
  * A tool with which the model hands work to another agent of the harbor and gets its answer. The caller's session is
  * let go while it waits. Several calls in one turn run side by side.
@@ -466,15 +479,7 @@ export function delegateTool(
 		execute: async (args, api, context) => {
 			const { agent, task, title, background } = args as { agent: string; task: string; title?: string; background?: boolean };
 			const spec = { agent, content: task, ...(title?.trim() ? { label: title.trim().slice(0, 100) } : {}) };
-			if (always || background === true) {
-				await session.tasks.background(api, "background", spec);
-				return { output: [{ type: "text", text: `${agent} is working on it in the background. Its answer will arrive as a message, which starts a new turn for you. If only that is left to wait for, end your turn now with a short word to the user: do not ask them anything, start the same work again, or do it yourself.` }] };
-			}
-			const ran = await session.tasks.run(api, { task: spec }, context, { timeoutMs: options.timeoutMs });
-			if (ran.park !== undefined) return ran.park;
-			const outcome = ran.outcomes.task;
-			if (outcome.status === "done") return { output: [{ type: "text", text: outcome.text }] };
-			return { output: [{ type: "text", text: `${agent} did not finish: ${outcome.reason ?? outcome.status}` }], isError: true };
+			return delegated(session, spec, agent, always || background === true, options.timeoutMs, api, context);
 		},
 		cancel: (_args, api) => session.tasks.cancel(api, ["task"]),
 	});

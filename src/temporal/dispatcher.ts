@@ -6,8 +6,8 @@ export interface TemporalDispatchOptions {
 	readonly client: Client;
 	/** The queue the workers of `pi-harbor/temporal/worker` listen on. */
 	readonly taskQueue: string;
-	/** The agents whose sessions run on Temporal. Do not define them on a harbor that is started: that would run them itself. */
-	readonly agents: readonly string[];
+	/** The agents whose sessions run on Temporal, and no more on this harbor. Default: those defined with `on: "workers"`. */
+	readonly agents?: readonly string[];
 	/** A session's workflow is `<idPrefix><session id>`. Default `pi-harbor:`; give each harbor its own if several share a namespace. */
 	readonly idPrefix?: string;
 	/** What Temporal's UI shows beside a workflow. Default: the agent's name, so nothing people or agents said goes to Temporal. */
@@ -25,14 +25,13 @@ export interface TemporalDispatchOptions {
 const LONGEST = 5 * 60_000;
 
 /**
- * Give sessions of `agents` that have work to Temporal: each gets a workflow, which ends when the session has nothing
+ * Give sessions of the agents on workers that have work to Temporal: each gets a workflow, which ends when the session has nothing
  * left to do or waits for others, and the next work gets another. Run it on every server that is always up, such as those
  * that serve chats: a session has one workflow at a time however many of these there are.
  */
 export function startTemporalDispatcher(harbor: Harbor, options: TemporalDispatchOptions): { stop(): Promise<void> } {
-	const { client, taskQueue, agents, idPrefix = "pi-harbor:", summary = ({ agent }) => agent, pollMs = 1_000, onerror = console.error } = options;
-	if (agents.length === 0) throw new Error("Name the agents that run on Temporal");
-	for (const agent of agents) if (harbor.agents.includes(agent)) throw new Error(`Agent ${agent} is defined on this harbor, which would run it itself. Define it on the Temporal workers only`);
+	const { client, taskQueue, agents = harbor.workerAgents, idPrefix = "pi-harbor:", summary = ({ agent }) => agent, pollMs = 1_000, onerror = console.error } = options;
+	if (agents.length === 0) throw new Error("No agent runs on workers: define one with { on: \"workers\" }, or name some as `agents`");
 	const run: RunOptions = { maxRunMs: options.maxRunMs ?? 24 * 3_600_000, heartbeatMs: options.heartbeatMs ?? 15_000 };
 	/** Sessions seen to by this, until a worker takes them up: when to look again whether one has a workflow. */
 	const given = new Map<string, { readonly id: string; readonly epoch: number; readonly wait: number; readonly at: number }>();
@@ -80,16 +79,18 @@ export function startTemporalDispatcher(harbor: Harbor, options: TemporalDispatc
 				}
 			});
 	};
+	const back = harbor.leave(agents);
 	const off = harbor.onWork(look);
 	const timer = setInterval(look, pollMs);
 	look();
 	return {
-		/** Before `harbor.stop()`. Workflows already started go on. */
+		/** Before `harbor.stop()`. Workflows already started go on. A harbor that stays up runs these agents itself again, if it defines them. */
 		stop: async () => {
 			stopped = true;
 			off();
 			clearInterval(timer);
 			await passing;
+			back();
 		},
 	};
 }

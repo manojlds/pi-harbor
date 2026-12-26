@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, it } from "vitest";
-import { demoAgent } from "../example/agent.ts";
+import { demoAgent } from "./demo-agent.ts";
 import { createHarbor, type Harbor } from "../src/index.ts";
 import { DATABASE_URL, newSessionId } from "./helpers.ts";
 

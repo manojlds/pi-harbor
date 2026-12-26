@@ -1,0 +1,20 @@
+#:schema https://pitchfork.jdx.dev/schema.json
+
+[daemons.temporal]
+run = "sh -c 'mkdir -p .local/temporal && exec temporal server start-dev --ip 127.0.0.1 --port 7234 --ui-port 8234 --db-filename .local/temporal/temporal.db'"
+mise = true
+ready_port = 7234
+retry = 3 # right after a stop its database can still be locked
+
+[daemons.worker]
+run = "node --env-file-if-exists=.env example/worker.ts"
+mise = true
+depends = ["temporal"]
+retry = 3
+
+[daemons.server]
+run = "node --env-file-if-exists=.env example/server.ts"
+mise = true
+depends = ["temporal"]
+ready_http = "http://127.0.0.1:4010/"
+retry = 3

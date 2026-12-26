@@ -1,0 +1,29 @@
+# `mise install`, then `mise run up`: see example/README.md
+[tools]
+node = "24"
+pnpm = "12.10.1"
+pitchfork = "2.17.0"
+"github:temporalio/cli" = "1.6.2"
+
+[tasks.db]
+description = "Start Postgres, with a database for the example (data in memory)"
+run = [
+	"docker compose up -d --wait",
+	"docker compose exec -T pg psql -U harbor -tAc \"SELECT 1 FROM pg_database WHERE datname = 'example'\" | grep -q 1 || docker compose exec -T pg createdb -U harbor example",
+]
+
+[tasks.install]
+run = "pnpm install --ignore-scripts"
+
+[tasks.up]
+description = "Start Postgres, Temporal, a worker and the chat server"
+depends = ["install", "db"]
+run = ["pitchfork start temporal worker server", "echo 'Chat: http://localhost:4010   Temporal: http://localhost:8234'"]
+
+[tasks.down]
+description = "Stop them, all but Postgres"
+run = "pitchfork stop server worker temporal"
+
+[tasks.temporal-reset]
+description = "Forget Temporal's history. Stop it first"
+run = "rm -rf .local/temporal"

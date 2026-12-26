@@ -1,7 +1,7 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { demoAgent } from "../example/agent.ts";
+import { demoAgent } from "./demo-agent.ts";
 import { type ChatEndpoint, type ChatOptions, createChatEndpoint } from "../src/chat.ts";
 import { type ChatClient, ChatError, type ChatState, createChatClient } from "../src/chat-client.ts";
 import { applyPatch, patchOf } from "../src/chat-state.ts";

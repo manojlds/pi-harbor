@@ -1,13 +1,13 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
-import { sayText } from "../example/agent.ts";
+import { sayText } from "./demo-agent.ts";
 import type { FeedEvent } from "../src/feed.ts";
 import { closeTestPool, DATABASE_URL, newSessionId, testPool } from "./helpers.ts";
 
-/** Two real server processes on one database, as `example/server.ts` runs them. */
+/** Two real server processes on one database, as `demo-server.ts` runs them. */
 
-const SERVER = fileURLToPath(new URL("../example/server.ts", import.meta.url));
+const SERVER = fileURLToPath(new URL("./demo-server.ts", import.meta.url));
 const LEASE_MS = 1500;
 const TICK_MS = 150;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));

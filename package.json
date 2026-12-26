@@ -33,7 +33,7 @@
 		"check": "tsc -p .",
 		"test": "vitest run",
 		"build": "node -e \"fs.rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json && node -e \"for (const each of ['page.html','fonts']) fs.cpSync('src/dev/'+each,'dist/dev/'+each,{recursive:true})\"",
-		"dev": "node src/cli.ts dev example/agents.ts --port 4010",
+		"dev": "node --env-file-if-exists=.env src/cli.ts dev example/agents.ts --port 4010",
 		"smoke:package": "node scripts/smoke-package.ts"
 	},
 	"dependencies": {

@@ -1,6 +1,6 @@
 import { get } from "node:http";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { defineChatAgents } from "../example/agents.ts";
+import { defineAgents } from "../example/agents.ts";
 import { type ChatState, createChatClient } from "../src/chat-client.ts";
 import { type DevServer, startDevServer } from "../src/dev/server.ts";
 import { createHarbor, type Harbor } from "../src/index.ts";
@@ -12,7 +12,7 @@ let harbor: Harbor;
 let page: DevServer;
 beforeAll(async () => {
 	harbor = createHarbor({ connectionString: DATABASE_URL, name: "dev-page", pollMs: 50 });
-	defineChatAgents(harbor, { prefix: PREFIX, tokensPerSecond: 0 });
+	defineAgents(harbor, { prefix: PREFIX, tokensPerSecond: 0 });
 	await harbor.start();
 	page = await startDevServer(harbor, { port: 0, allowHosts: ["box.example"], examples: ["hi"] });
 });
@@ -30,7 +30,7 @@ it("serves its page, the browser client and its fonts, and names the agents", as
 		expect((await response.arrayBuffer()).byteLength).toBeGreaterThan(500);
 	}
 	expect((await fetch(`${page.url}/client/chat.js`)).status).toBe(404);
-	expect(await (await fetch(`${page.url}/dev.json`)).json()).toEqual({ agents: ["assistant", "researcher", "checker"].map((name) => PREFIX + name), examples: ["hi"] });
+	expect(await (await fetch(`${page.url}/dev.json`)).json()).toEqual({ agents: ["assistant", "researcher", "checker", "specialist"].map((name) => PREFIX + name), examples: ["hi"] });
 });
 
 it("answers only to names it was told of", async () => {

@@ -2,13 +2,16 @@ import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import type { CodemodeRunOptions, CodemodeSandboxBase } from "@earendil-works/pi-codemode/portable";
 import { defineTool, type Extension, hook, ToolTask } from "@earendil-works/pi-durable";
 import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
-import { obj, oneOf, str } from "@earendil-works/pi-schema";
+import { arr, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { HeldSession } from "./host.ts";
+import { type DynamicAgent, specOf, toolList } from "./dynamic.ts";
 import { questionTool } from "./tasks.ts";
 
 export interface WorkflowOptions {
 	/** The agents scripts may run, each with what the model is told it is for. */
 	readonly agents: Readonly<Record<string, string>>;
+	/** Lets scripts make up agents too: this one, with instructions and tools of the script's choice. */
+	readonly dynamic?: DynamicAgent;
 	/** How many agent runs one script may start in all. Default 200. */
 	readonly maxRuns?: number;
 	/** How many of them run at once; the others wait their turn. Default 8. */
@@ -90,7 +93,8 @@ function limitComputing(sandbox: CodemodeSandboxBase, ms: number): CodemodeSandb
  */
 export function workflows(session: Pick<HeldSession, "id" | "tasks">, options: WorkflowOptions): Extension {
 	const names = Object.keys(options.agents);
-	if (names.length === 0) throw new Error("workflows needs at least one agent");
+	const { dynamic } = options;
+	if (names.length === 0 && dynamic === undefined) throw new Error("workflows needs at least one agent");
 	const maxRuns = options.maxRuns ?? 200;
 	const atOnce = options.atOnce ?? 8;
 	if (!(atOnce >= 1) || !(maxRuns >= 1)) throw new Error("atOnce and maxRuns must be at least 1");
@@ -101,13 +105,20 @@ export function workflows(session: Pick<HeldSession, "id" | "tasks">, options: W
 	const runAgent = defineTool({
 		name: RUN,
 		description: "Run an agent on a task and get its answer as text. Rejects if it does not finish. It sees only the task you write.",
-		parameters: obj({ agent: oneOf(names, { description: "Which agent" }), task: str({ description: "What to do, with everything it needs to know" }) }),
+		parameters: obj({
+			...(names.length === 0 ? {} : dynamic === undefined ? { agent: oneOf(names, { description: "Which agent" }) } : { agent: opt(oneOf(names, { description: "Which agent, unless you make one up" })) }),
+			...(dynamic === undefined ? {} : { instructions: opt(str({ description: "To make up an agent instead: who it is and how it works" })), tools: opt(arr(oneOf(dynamic.tools.map((tool) => tool.name)), { description: "The tools of the agent you make up" })) }),
+			task: str({ description: "What to do, with everything it needs to know" }),
+		}),
 		callers: ["tools"],
 		replay: "safe",
-		execute: async ({ agent, task }, api, context) => {
+		execute: async (args, api, context) => {
+			const { agent: named, instructions, tools, task } = args as { agent?: string; instructions?: string; tools?: string[]; task: string };
+			if ((named === undefined) === (instructions === undefined)) throw new Error(dynamic === undefined ? "Which agent?" : "Give either agent or instructions");
+			const agent = named ?? (dynamic as DynamicAgent).name;
 			const script = await api.memo<number>(SCRIPT, context);
 			if (script === undefined) throw new Error(`${RUN} is for scripts`);
-			const ran = await session.tasks.run(api, { run: { agent, content: task } }, context, {
+			const ran = await session.tasks.run(api, { run: { agent, content: task, ...(instructions === undefined ? {} : { data: specOf({ name: agent, instructions, tools }) }) } }, context, {
 				timeoutMs: options.timeoutMs,
 				group: { id: `${session.id}:${script}`, atOnce, limit: maxRuns },
 			});
@@ -140,7 +151,7 @@ export function workflows(session: Pick<HeldSession, "id" | "tasks">, options: W
 			{
 				key: "workflows",
 				render: () =>
-					`For work with several parts, write a codemode script that runs other agents and combines their answers. \`await tools.${RUN}({ agent, task })\` returns the agent's answer as text and rejects if it did not finish. Run independent parts together with Promise.all, or Promise.allSettled if some may fail, and give one agent's answer to the next where it needs it. \`await tools.ask_user({ question })\` asks the user. A script may start ${maxRuns} agent runs; ${atOnce} run at once and the others wait. Waiting costs nothing, so set no timeout. Return only what you need for your answer.\nAgents:\n${list}`,
+					`For work with several parts, write a codemode script that runs other agents and combines their answers. \`await tools.${RUN}({ agent, task })\` returns the agent's answer as text and rejects if it did not finish. Run independent parts together with Promise.all, or Promise.allSettled if some may fail, and give one agent's answer to the next where it needs it. \`await tools.ask_user({ question })\` asks the user. A script may start ${maxRuns} agent runs; ${atOnce} run at once and the others wait. Waiting costs nothing, so set no timeout. Return only what you need for your answer.${names.length === 0 ? "" : `\nAgents:\n${list}`}${dynamic === undefined ? "" : `\nFor work none of them is for, make one up: \`await tools.${RUN}({ instructions, tools, task })\`. Its tools can be:\n${toolList(dynamic)}`}`,
 			},
 		],
 	};

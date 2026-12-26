@@ -126,6 +126,8 @@ export interface HeldSession {
 	readonly id: string;
 	/** Work this session's tools hand to other agents, to people or to other systems, and wait for without holding a server. */
 	readonly tasks: HeldTasks;
+	/** The `data` of the task this session was made for, if it was made for one that has some. */
+	taskData(): Promise<JsonValue | undefined>;
 	/**
 	 * Change the app's own tables and this session together: `run` writes to Postgres on the connection it gets, and
 	 * its writes land in one transaction with a commit of `through` (a tool's `api`, or an action's `root`); `write`
@@ -169,8 +171,8 @@ export interface HostOptions {
 	readonly idleMs?: number;
 	/** The most sessions held here at once. Default: no limit. */
 	readonly maxSessions?: number;
-	/** False: it takes up no session by itself, only those `run()` names. Default true. */
-	readonly claim?: boolean;
+	/** Whose sessions it takes up by itself, asked anew each time; others only when `run()` names one. Default: all of `agents`. */
+	readonly claims?: () => readonly string[];
 	/** At most this many sessions claimed per pass. Default 20. */
 	readonly claimBatch?: number;
 	readonly log?: (event: string, fields: Record<string, unknown>) => void;
@@ -327,7 +329,7 @@ export class SessionHost {
 		await this.#renew();
 		// Said again until it is stored: others claim a dead server's sessions by it.
 		for (const held of this.#held.values()) if (held.unsaid) this.#onWake(held, held.harness.wake());
-		if (!this.#draining && this.#options.claim !== false) await this.#claim();
+		if (!this.#draining) await this.#claim();
 		await this.#queueCalls();
 		if (this.#draining) return;
 		await this.#evictIdle();
@@ -362,7 +364,8 @@ export class SessionHost {
 	 */
 	async #claim(): Promise<void> {
 		const room = Math.min(this.#options.claimBatch ?? 20, this.#room());
-		if (room <= 0) return;
+		const agents = this.#claims();
+		if (room <= 0 || agents.length === 0) return;
 		const claimed = await this.#options.pool.query<{ session_id: string; agent: string; epoch: string }>(
 			`UPDATE ph_sessions s SET owner = $1, epoch = s.epoch + 1, lease_until = now() + $2 * interval '1 millisecond'
 			 WHERE s.session_id IN (
@@ -370,7 +373,7 @@ export class SessionHost {
 				WHERE c.agent = ANY($4) AND ${WAITING}
 				ORDER BY c.active DESC, (SELECT min(i.id) FROM ph_calls i WHERE i.session_id = c.session_id AND i.status = 'pending') NULLS FIRST, c.session_id LIMIT $3 FOR UPDATE SKIP LOCKED)
 			 RETURNING s.session_id, s.agent, s.epoch`,
-			[this.owner, this.#leaseMs, room, [...this.#options.agents.keys()]],
+			[this.owner, this.#leaseMs, room, agents],
 		);
 		await Promise.all(claimed.rows.map((row) => this.#open(row.session_id, row.agent, Number(row.epoch))));
 	}
@@ -437,6 +440,10 @@ export class SessionHost {
 			});
 			const session: HeldSession = {
 				id: sessionId,
+				taskData: async () => {
+					const found = await this.#options.pool.query<{ data: string | null }>("SELECT input::json ->> 'data' AS data FROM ph_work WHERE runs_in = $1 ORDER BY at, id LIMIT 1", [sessionId]);
+					return found.rows[0]?.data == null ? undefined : (JSON.parse(found.rows[0].data) as JsonValue);
+				},
 				tasks: heldTasks(this.#options.pool, sessionId, limitsRuns(this.#options.atOnce)),
 				transact: (through, effect) =>
 					storage.transact(effect.key, effect.run, (id) =>
@@ -727,6 +734,10 @@ export class SessionHost {
 		}
 	}
 
+	#claims(): readonly string[] {
+		return this.#options.claims?.() ?? [...this.#options.agents.keys()];
+	}
+
 	#room(): number {
 		return (this.#options.maxSessions ?? Number.POSITIVE_INFINITY) - this.#held.size;
 	}
@@ -738,7 +749,7 @@ export class SessionHost {
 	async #evictIdle(): Promise<void> {
 		const crowded =
 			this.#room() <= 0 &&
-			(await this.#options.pool.query(`SELECT 1 FROM ph_sessions c WHERE c.agent = ANY($1) AND ${WAITING} LIMIT 1`, [[...this.#options.agents.keys()]])).rows.length > 0;
+			(await this.#options.pool.query(`SELECT 1 FROM ph_sessions c WHERE c.agent = ANY($1) AND ${WAITING} LIMIT 1`, [this.#claims()])).rows.length > 0;
 		// Whoever runs one session waits for it to end.
 		const after = (held: Held) => (crowded ? 0 : this.#runs.has(held.sessionId) ? Math.min(200, this.#idleMs) : this.#idleMs);
 		const idle = (held: Held) => !held.wake.active && held.queued.size === 0 && Date.now() - held.busyAt >= after(held);

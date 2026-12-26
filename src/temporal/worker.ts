@@ -23,7 +23,8 @@ export interface TemporalWorkerOptions {
 }
 
 /**
- * A Temporal worker that runs the sessions of the agents `harbor` defines. It starts the harbor, which then takes up no
+ * A Temporal worker that runs sessions of the agents `harbor` defines, for which it needs nothing but the harbor your
+ * servers make too. It starts the harbor, which then takes up no
  * session by itself. `run()` it; on SIGINT or SIGTERM, or `shutdown()`, it hands its sessions over between two of their
  * steps and stops the harbor.
  */
@@ -77,7 +78,7 @@ export async function createTemporalWorker(harbor: Harbor, options: TemporalWork
 		// Sessions are let go by the drain below; this is only for when that does not end.
 		shutdownGraceTime: drainMs + 10_000,
 	} as WorkerOptions);
-	await harbor.start({ claim: false });
+	await harbor.start({ only: "asked" });
 
 	// Temporal's signal handlers call this too.
 	const shutdown = worker.shutdown.bind(worker);
