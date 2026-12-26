@@ -44,6 +44,9 @@ const workflows = async (query = "") => {
 };
 const ends = (id: string) => harbor().tasks.wait(id, { timeoutMs: 40_000 });
 const start = (content: string, agent = "worker") => harbor().tasks.start({ agent: `${PREFIX}${agent}`, content });
+/** Until its tool call is under way: Pi Durable stores that it means to run it first, and one killed before that is begun elsewhere. */
+const calling = (id: string) =>
+	until("its tool call", async () => ((await (await testPool()).query("SELECT 1 FROM ph_tasks WHERE session_id = $1 AND record::json ->> 'kind' = 'pi.tool' AND record::json -> 'state' -> 'checkpoint' ->> 'replay' IS NOT NULL", [id])).rowCount ?? 0) > 0);
 const ran = async (text: string) => (await (await testPool()).query("SELECT 1 FROM test_danger WHERE text = $1", [text])).rowCount;
 
 beforeAll(async () => {
@@ -91,8 +94,7 @@ it("goes on elsewhere when a worker is killed", { timeout: 60_000 }, async () =>
 	const first = await startWorker("w1");
 	const mark = `15000 killed ${PREFIX}`;
 	const id = await start(`slow ${mark}`);
-	await until("it to be at work", async () => (await harbor().sessions.get(id).info())?.owner?.startsWith("w1:") === true);
-	await new Promise((resolve) => setTimeout(resolve, 500));
+	await calling(id);
 	first.kill("SIGKILL");
 	await startWorker("w2");
 	// Pi Durable does not repeat a tool call that may have had an effect: it tells the model that it was cut off.
@@ -104,8 +106,7 @@ it("lets a tool call end when a worker is told to stop, and another worker goes 
 	const first = await startWorker("w1");
 	const mark = `2000 drained ${PREFIX}`;
 	const id = await start(`slow ${mark}`);
-	await until("it to be at work", async () => (await harbor().sessions.get(id).info())?.owner?.startsWith("w1:") === true);
-	await new Promise((resolve) => setTimeout(resolve, 500));
+	await calling(id);
 	first.kill("SIGTERM");
 	const second = startWorker("w2");
 	expect(await exited(first)).toBe(0);
@@ -117,7 +118,7 @@ it("lets a tool call end when a worker is told to stop, and another worker goes 
 it("stops the agent when its workflow is cancelled, and the workflow when the task is", { timeout: 60_000 }, async () => {
 	await startWorker("w1");
 	const [one, other] = [await start("hang x"), await start("hang y")];
-	for (const id of [one, other]) await until("it to be at work", async () => (await harbor().sessions.get(id).info())?.owner !== undefined);
+	for (const id of [one, other]) await calling(id);
 	await temporal.client.workflow.getHandle(ID + one).cancel();
 	expect(await ends(one)).toMatchObject({ status: "cancelled" });
 	await harbor().tasks.cancel(other);
