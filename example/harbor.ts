@@ -1,8 +1,9 @@
 import { createHarbor, type Harbor } from "../src/index.ts";
 import { defineAgents } from "./agents.ts";
+import { chosenModel } from "./models.ts";
 
 /** What the server and the workers have in common: the database, the limits and the agents. */
-export function openHarbor(name: string): Harbor {
+export async function openHarbor(name: string): Promise<Harbor> {
 	const harbor = createHarbor({
 		connectionString: process.env.DATABASE_URL ?? "postgres://harbor:harbor@127.0.0.1:55450/example",
 		name,
@@ -12,7 +13,7 @@ export function openHarbor(name: string): Harbor {
 			if (/fail|lost/.test(event)) console.error(event, fields);
 		},
 	});
-	defineAgents(harbor, { model: process.env.CHAT_MODEL });
+	defineAgents(harbor, { model: await chosenModel() });
 	return harbor;
 }
 

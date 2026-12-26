@@ -5,6 +5,6 @@ import { openHarbor, TEMPORAL } from "./harbor.ts";
 /** A worker. It says nothing about any agent: they come with the harbor. Start as many as you need. */
 const { address, namespace, taskQueue } = TEMPORAL;
 const connection = await NativeConnection.connect({ address });
-const worker = await createTemporalWorker(openHarbor(`worker-${process.pid}`), { connection, namespace, taskQueue, maxSessions: 20 });
+const worker = await createTemporalWorker(await openHarbor(`worker-${process.pid}`), { connection, namespace, taskQueue, maxSessions: 20 });
 await worker.run(); // until SIGINT or SIGTERM
 await connection.close();

@@ -160,7 +160,7 @@ it("runs the example: one definition, a server that leaves its agents to workers
 	const admin = await testPool();
 	await admin.query(`CREATE DATABASE ${name}`);
 	const url = Object.assign(new URL(DATABASE_URL), { pathname: `/${name}` }).href;
-	const env = { ...process.env, CHAT_MODEL: undefined, DATABASE_URL: url, TEMPORAL_ADDRESS: temporal.address, TEMPORAL_TASK_QUEUE: name, PORT: "0" };
+	const env = { ...process.env, MODEL: undefined, DATABASE_URL: url, TEMPORAL_ADDRESS: temporal.address, TEMPORAL_TASK_QUEUE: name, PORT: "0" };
 	const run = (file: string) => {
 		const child = spawn(process.execPath, [fileURLToPath(new URL(`../example/${file}`, import.meta.url))], { env, stdio: ["ignore", "pipe", "pipe"] });
 		let said = "";

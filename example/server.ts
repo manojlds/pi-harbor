@@ -7,7 +7,7 @@ import { openHarbor, TEMPORAL } from "./harbor.ts";
 /** The chat server. It runs the assistant, and hands the agents marked `on: "workers"` to Temporal. */
 const { address, namespace, taskQueue } = TEMPORAL;
 const connection = await Connection.connect({ address });
-const harbor = openHarbor(`server-${process.pid}`);
+const harbor = await openHarbor(`server-${process.pid}`);
 const dispatcher = startTemporalDispatcher(harbor, { client: new Client({ connection, namespace }), taskQueue });
 await harbor.start();
 

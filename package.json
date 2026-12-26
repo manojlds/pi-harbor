@@ -92,7 +92,8 @@
 		"./chat/client": "./src/chat-client.ts",
 		"./dev": "./src/dev/server.ts",
 		"./temporal": "./src/temporal/dispatcher.ts",
-		"./temporal/worker": "./src/temporal/worker.ts"
+		"./temporal/worker": "./src/temporal/worker.ts",
+		"./ai/providers": "./src/re/providers.ts"
 	},
 	"publishConfig": {
 		"access": "public",
@@ -176,6 +177,10 @@
 			"./temporal/worker": {
 				"types": "./dist/temporal/worker.d.ts",
 				"default": "./dist/temporal/worker.js"
+			},
+			"./ai/providers": {
+				"types": "./dist/re/providers.d.ts",
+				"default": "./dist/re/providers.js"
 			}
 		}
 	},

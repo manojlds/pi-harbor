@@ -63,9 +63,24 @@ peer dependencies by themselves). Import them through pi-harbor, and there is no
 ```ts
 import { createHarbor } from "pi-harbor";
 import { createRegistry, defineTool } from "pi-harbor/durable";   // Pi Durable
-import { createModels } from "pi-harbor/ai/models";               // Pi AI
+import { builtinModels } from "pi-harbor/ai/providers";           // Pi AI
 import { obj, str } from "pi-harbor/schema";
 ```
+
+An agent needs a model. `builtinModels()` has all providers, each with its usual key from the environment
+(`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, ...):
+
+```ts
+const models = builtinModels();
+harbor.defineAgent("assistant", {
+	models,
+	model: { provider: "anthropic", modelId: "claude-sonnet-5-6" }, // or { provider: "openai", modelId: "gpt-5.4-mini" }
+	registry: createRegistry(),                                     // its tools
+	instructions: "You are a helpful assistant.",
+});
+```
+
+`createModels()` from `pi-harbor/ai/models` starts empty, for providers and keys of your own.
 
 If your app imports `@earendil-works/...` packages itself, add those to its own dependencies at exactly the version
 pi-harbor names in its `peerDependencies`: both must load the same copy of Pi Durable, or no turn runs.

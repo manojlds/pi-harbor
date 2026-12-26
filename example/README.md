@@ -9,14 +9,23 @@ mise run up      # Postgres, Temporal, a worker, the chat server
 - **Temporal:** http://localhost:8234
 - `pitchfork logs worker`, `mise run down`
 
-It runs on a scripted model that costs nothing. For a real one, put this in `.env` and run `mise run down` and `mise run up`:
+It runs on a scripted model that costs nothing. For a real one, name it in `.env` as `provider/model`, with that provider's
+API key, for example:
 
 ```sh
-OPENCODE_API_KEY=...
-CHAT_MODEL=hy4-flash
+MODEL=anthropic/claude-sonnet-5-6
+ANTHROPIC_API_KEY=...
 ```
 
-Then start a new conversation: one keeps the model it was begun with.
+| Provider | `MODEL` | Key |
+| --- | --- | --- |
+| Anthropic | `anthropic/claude-sonnet-5-6` | `ANTHROPIC_API_KEY` |
+| OpenAI | `openai/gpt-5.4-mini` | `OPENAI_API_KEY` |
+| Google | `google/gemini-3.8-flash` | `GEMINI_API_KEY` |
+| OpenRouter | `openrouter/x-ai/grok-4.7` | `OPENROUTER_API_KEY` |
+
+All providers of [Pi AI](https://github.com/earendil-works/pi/tree/main/packages/ai) work. A wrong name lists what there is.
+Restart with `mise run down` and `mise run up`. Then start a new conversation: one keeps the model it was begun with.
 
 Without Temporal, `pnpm run dev` runs everything in one process.
 

@@ -1,7 +1,7 @@
 import { createRegistry, defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { obj, str } from "@earendil-works/pi-schema";
 import { approvals, createAgentTool, delegateTool, dynamicAgent, type Harbor, questionTool } from "../src/index.ts";
-import { realModels, scriptedModels } from "./models.ts";
+import { chosenModel, modelOf, realModels, scriptedModels } from "./models.ts";
 import { wikipedia } from "./wikipedia.ts";
 
 /**
@@ -12,8 +12,8 @@ export function defineAgents(harbor: Harbor, options: { prefix?: string; model?:
 	const { prefix = "", model, tokensPerSecond, maxCost = 0.25 } = options;
 	const name = (agent: string) => prefix + agent;
 	const use = (role: "assistant" | "researcher" | "checker" | "specialist") => ({
-		models: model === undefined ? scriptedModels(role, tokensPerSecond, name) : realModels(),
-		model: model === undefined ? { provider: "scripted", modelId: role === "assistant" ? "large" : "small" } : { provider: "opencode-go", modelId: model },
+		models: model === undefined ? scriptedModels(role, tokensPerSecond, name) : realModels,
+		model: model === undefined ? { provider: "scripted", modelId: role === "assistant" ? "large" : "small" } : modelOf(model),
 	});
 
 	/** Agents the assistant makes up: it writes their instructions and picks from these tools. */
@@ -73,5 +73,5 @@ export function defineAgents(harbor: Harbor, options: { prefix?: string; model?:
 }
 
 /** For `pi-harbor dev example/agents.ts`, which runs them all in one process. */
-export default (harbor: Harbor) => defineAgents(harbor, { model: process.env.CHAT_MODEL });
+export default async (harbor: Harbor) => defineAgents(harbor, { model: await chosenModel() });
 export const examples = ["Research Rotterdam, Singapore", "Make Poet to write four lines about harbors", "Ask me which harbor I like most", "Publish Hello everyone"];

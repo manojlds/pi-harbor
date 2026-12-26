@@ -1,14 +1,27 @@
 import { calculateCost, createModels, type Models } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { opencodeGoProvider } from "@earendil-works/pi-ai/providers/opencode-go";
+import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import { textOf } from "../src/transcript.ts";
 
-/** OpenCode Go, with `OPENCODE_API_KEY`. */
-export const realModels = (): Models => {
-	const models = createModels();
-	models.setProvider(opencodeGoProvider());
-	return models;
+/** Every provider Pi AI knows, each with the key its own tools use, such as `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. */
+export const realModels = builtinModels();
+
+/** `provider/model`, such as `anthropic/claude-sonnet-5-6`. */
+export const modelOf = (name: string): { provider: string; modelId: string } => {
+	const slash = name.indexOf("/");
+	return { provider: name.slice(0, slash), modelId: name.slice(slash + 1) };
 };
+
+/** What `MODEL` names, if it is there and has its key. Undefined if it is not set: then the scripted model answers. */
+export async function chosenModel(): Promise<string | undefined> {
+	const name = process.env.MODEL;
+	if (!name) return undefined;
+	const { provider, modelId } = modelOf(name);
+	if (realModels.getProvider(provider) === undefined) throw new Error(`MODEL=${name}: give it as provider/model, with one of these providers: ${realModels.getProviders().map((each) => each.id).join(", ")}`);
+	if (realModels.getModel(provider, modelId) === undefined) throw new Error(`MODEL=${name}: ${provider} has ${realModels.getModels(provider).map((each) => each.id).join(", ")}`);
+	if ((await realModels.checkAuth(provider)) === undefined) throw new Error(`MODEL=${name}: there is no API key for ${provider} in the environment or .env`);
+	return name;
+}
 
 const WORDS = "the harbor keeps every session in one database so that any server can take it over and go on where another one stopped".split(" ");
 const words = (count: number) => Array.from({ length: count }, (_, index) => WORDS[index % WORDS.length]).join(" ");
