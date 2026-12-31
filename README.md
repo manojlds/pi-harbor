@@ -22,6 +22,7 @@ const session = await harbor.sessions.create("extractor", { id: taskId }); // ma
 await session.send("extract the rates", { requestId });                    // from any server
 const summary = await session.call("summary");                             // runs where the session is
 const stop = await session.follow((event) => ...);                         // snapshot, then every change
+const entries = await session.entries();                                   // the conversation as stored: messages whole, with tool calls
 const answer = await session.ask("is source 12 in force?", { requestId }); // input and its answer, e.g. from a tool
 await harbor.schedules.set("daily", { agent: "extractor", content: "refresh", cron: "0 6 * * *" });
 
@@ -80,7 +81,9 @@ harbor.defineAgent("assistant", {
 });
 ```
 
-`createModels()` from `pi-harbor/ai/models` starts empty, for providers and keys of your own.
+`createModels()` from `pi-harbor/ai/models` starts empty, for providers and keys of your own. For a service that speaks
+OpenAI's chat completions, such as a gateway in front of several providers, `createProvider` from there takes
+`openAICompletionsApi()` from `pi-harbor/ai/openai-completions` ([`example/models.ts`](example/models.ts) has one).
 
 If your app imports `@earendil-works/...` packages itself, add those to its own dependencies at exactly the version
 pi-harbor names in its `peerDependencies`: both must load the same copy of Pi Durable, or no turn runs.
@@ -464,15 +467,32 @@ await client.send(id, "And their prices");
 ```ts
 const used = await harbor.sessions.get(id).usage();
 used.cost;            // US dollars: the session and every agent under it
+used.reported;        // what the providers said they billed, or null if none said
+used.estimated;       // by the models' list prices alone
 used.tokens;          // { input, output, cacheRead, cacheWrite, total }
 used.agents[0];       // the session itself: { sessionId, agent, label, model, context: { tokens, window }, cost, tokens, models, tools }
 used.agents.slice(1); // the agents under it, with their parent and status
 ```
 
 - It is read from the tables: on any server, also one that runs none of these agents, and long after they ended.
-- **Cost** is what the provider said it billed, if it says so, otherwise the model's list price, and 0 for a model without
-  a price. A request counts once it has ended, also if it failed or was stopped. Deleting a session deletes its usage; what
-  it spent still counts towards [spending limits](#spending-limits).
+- **Cost** is, for each request, what the provider said it billed if it said so, otherwise the model's list price, and 0
+  for a model without a price. It is what [spending limits](#spending-limits) count. A request counts once it has ended,
+  also if it failed or was stopped. Deleting a session deletes its usage; what it spent still counts towards the limits.
+- **Reported and estimated** are the two kept apart, and never added. `reported` is the sum of what was said to be
+  billed, and `null` when nothing was said: not known, which is not free. `estimated` is the list price of every request,
+  whatever was billed, so it prices history the same way when a provider starts or stops saying. Each agent, and each
+  model in `models`, has both.
+- **Who says what it billed.** Pi AI reads it for OpenRouter. For another service, such as a gateway of your own, say
+  where it is with `createHarbor({ reportedCost })`: `headers(headers, model)` for a response header, `event(event, model)`
+  for an event of the stream as the provider sent it (the OpenAI and Anthropic APIs, among others, pass them on). Each
+  returns US dollars or undefined, and the last one found is the request's.
+
+  ```ts
+  createHarbor({ ..., reportedCost: { event: (event) => (event as { usage?: { cost?: number } }).usage?.cost } });
+  ```
+
+  What was said is stored when the answer arrives, a moment before the answer itself: a server that dies in between
+  leaves it counted in `reported` and the request, which runs again, not yet in `cost`.
 - **Context** is what the latest answer left in it. After a compaction it is not known until the next answer.
 - `createChatEndpoint({ usage: true })` puts it in `state.usage` for the chat's user, updated as agents work. Off by
   default: it shows users what you pay.

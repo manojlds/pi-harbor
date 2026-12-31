@@ -31,3 +31,4 @@ export type { RunLimits } from "./tasks.ts";
 export { type AgentSpec, createAgentTool, type DynamicAgent, type DynamicAgentOptions, dynamicAgent } from "./dynamic.ts";
 export type { HarborTelemetry } from "./telemetry.ts";
 export type { TraceContent } from "./trace-content.ts";
+export type { ReportedCost } from "./reported-cost.ts";

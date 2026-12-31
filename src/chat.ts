@@ -211,7 +211,7 @@ export function createChatEndpoint(harbor: Harbor, options: ChatOptions): ChatEn
 		if (used === undefined) return undefined;
 		const idOf = (id: string) => (id === sessionId ? id.slice(PREFIX.length) : id);
 		const [own, ...under] = used.agents as [AgentUsage, ...AgentUsage[]];
-		const shown = [own, ...under.slice(-(AGENTS - 1))].map(({ sessionId: id, parent, label, status, model, context, maxCost, cost, tokens }): ChatAgentUsage => ({
+		const shown = [own, ...under.slice(-(AGENTS - 1))].map(({ sessionId: id, parent, label, status, model, context, maxCost, cost, estimated, reported, tokens }): ChatAgentUsage => ({
 			id: idOf(id),
 			...(parent === undefined ? {} : { parent: idOf(parent) }),
 			label,
@@ -220,9 +220,11 @@ export function createChatEndpoint(harbor: Harbor, options: ChatOptions): ChatEn
 			...(context === undefined ? {} : { context }),
 			...(maxCost === undefined ? {} : { maxCost }),
 			cost,
+			estimated,
+			reported,
 			tokens,
 		}));
-		return { cost: used.cost, tokens: used.tokens, agents: shown, more: used.agents.length - shown.length };
+		return { cost: used.cost, estimated: used.estimated, reported: used.reported, tokens: used.tokens, agents: shown, more: used.agents.length - shown.length };
 	};
 
 	/** The chat as it is now. What is asked for in here is only what the watched session does not say. */

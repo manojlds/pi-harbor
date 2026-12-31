@@ -16,6 +16,7 @@ import { checkMaxCost, limitModels, noteSpender, overLimit, reasonOf, type Spend
 import { failed, type HarborTelemetry, parentOf, routed, spanned } from "./telemetry.ts";
 import type { TelemetryContext, TelemetrySpan } from "@earendil-works/pi-telemetry";
 import { contentModels, type TraceContent } from "./trace-content.ts";
+import { costedModels, noteReported, type ReportedCost } from "./reported-cost.ts";
 
 const context = BACKGROUND_CONTEXT;
 
@@ -180,6 +181,7 @@ export interface HostOptions {
 	readonly claimBatch?: number;
 	readonly log?: (event: string, fields: Record<string, unknown>) => void;
 	readonly spending?: Spending;
+	readonly reportedCost?: ReportedCost;
 	readonly atOnce?: RunLimits;
 	readonly telemetry?: HarborTelemetry;
 	readonly traceContent?: boolean | TraceContent;
@@ -475,7 +477,10 @@ export class SessionHost {
 				{
 					// As a function, so that models the app looks up anew each time stay so.
 					models: () => {
-						const limited = limitModels(typeof agent.models === "function" ? agent.models() : agent.models, () => overLimit(this.#options.pool, sessionId, this.#options.spending ?? {}));
+						const costed = costedModels(typeof agent.models === "function" ? agent.models() : agent.models, this.#options.reportedCost, (model, cost) =>
+							noteReported(this.#options.pool, sessionId, model, cost).catch((error: unknown) => this.#log("reported_cost_failed", { sessionId, model, error: String(error) })),
+						);
+						const limited = limitModels(costed, () => overLimit(this.#options.pool, sessionId, this.#options.spending ?? {}));
 						const { traceContent } = this.#options;
 						return route === undefined || !traceContent ? limited : contentModels(limited, traceContent === true ? {} : traceContent);
 					},

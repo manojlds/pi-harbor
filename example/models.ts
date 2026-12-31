@@ -2,6 +2,7 @@ import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completio
 import { calculateCost, createModels, createProvider, type Models } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
+import type { ReportedCost } from "../src/index.ts";
 import { textOf } from "../src/transcript.ts";
 
 /** Every provider Pi AI knows, each with the key its own tools use, such as `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. */
@@ -16,6 +17,8 @@ export const realModels = builtinModels();
  *   and spending limits never hold.
  * - `GATEWAY_COMPAT`: JSON of Pi AI's `compat` for the models behind it, such as `{"cacheControlFormat":"anthropic"}`.
  * - `GATEWAY_CONTEXT`: the model's context window in tokens. Default 200,000.
+ * - `GATEWAY_REPORTED_COST`: where the gateway says what a request cost, in US dollars: `event:usage.cost` for a field
+ *   of a stream event, `header:<name>` for a response header. See `reportedCost` below.
  */
 function gateway(modelId: string) {
 	const { OPENAI_API_BASE: base, OPENAI_API_KEY: apiKey } = process.env;
@@ -140,4 +143,17 @@ export function scriptedModels(role: "assistant" | "researcher" | "checker" | "s
 		streamSimple: (...args: Parameters<typeof faux.provider.streamSimple>) => charged(faux.provider.streamSimple(...args)),
 	} as typeof faux.provider);
 	return models;
+}
+
+/**
+ * A harbor's `reportedCost` from `GATEWAY_REPORTED_COST`, or none: `event:<path>` reads a number at that path of each
+ * event of the stream (`event:usage.cost`), `header:<name>` reads one from a response header.
+ */
+export function reportedCost(spec = process.env.GATEWAY_REPORTED_COST): ReportedCost | undefined {
+	const [kind, where] = (spec ?? "").split(/:(.*)/s) as [string, string | undefined];
+	if (!where) return undefined;
+	const number = (value: unknown) => (value === undefined || value === null || value === "" ? undefined : Number(value));
+	if (kind === "header") return { headers: (headers) => number(headers[where.toLowerCase()]) };
+	if (kind === "event") return { event: (event) => number(where.split(".").reduce<unknown>((at, key) => (at as Record<string, unknown> | null | undefined)?.[key], event)) };
+	throw new Error(`GATEWAY_REPORTED_COST must be event:<path> or header:<name>, not ${spec}`);
 }

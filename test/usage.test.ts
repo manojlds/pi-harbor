@@ -1,5 +1,7 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { createModels } from "@earendil-works/pi-ai/models";
+import type { AssistantMessageEventStream } from "@earendil-works/pi-ai";
+import { calculateCost, createModels } from "@earendil-works/pi-ai/models";
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { createRegistry } from "@earendil-works/pi-durable";
 import { afterAll, beforeAll, expect, it } from "vitest";
@@ -24,7 +26,16 @@ async function until<T>(what: string, check: () => Promise<T | undefined | false
 	}
 }
 beforeAll(async () => {
-	agents = createHarbor({ connectionString: DATABASE_URL, name: "usage-agents", pollMs: 50, idleMs: 300 });
+	agents = createHarbor({
+		connectionString: DATABASE_URL,
+		name: "usage-agents",
+		pollMs: 50,
+		idleMs: 300,
+		reportedCost: {
+			headers: (headers) => (headers["x-billed"] === undefined ? undefined : Number(headers["x-billed"])),
+			event: (event) => (event as { usage?: { cost?: number } }).usage?.cost,
+		},
+	});
 	defineAgents(agents, { prefix: PREFIX, tokensPerSecond: 0 });
 	agents.defineAgent(`${PREFIX}compacting`, () => {
 		const faux = fauxProvider({ provider: "faux", api: `faux-${PREFIX}`, models: [{ id: "m" }] });
@@ -39,6 +50,40 @@ beforeAll(async () => {
 			actions: { compact: async ({ harness, root }) => (await harness.waitForTask(await root.compact(undefined, BACKGROUND_CONTEXT), BACKGROUND_CONTEXT)).state.status },
 		};
 	});
+	// A gateway that says what it billed: in a header for the first request, in the stream's last event from then on.
+	for (const [name, cost] of [["billed", { input: 3, output: 15, cacheRead: 0, cacheWrite: 0 }], ["unpriced", undefined]] as const) {
+		agents.defineAgent(`${PREFIX}${name}`, () => {
+			const faux = fauxProvider({ provider: "gateway", api: `faux-${PREFIX}${name}`, models: [{ id: "m", ...(cost === undefined ? {} : { cost }) }] });
+			faux.setResponses(Array.from({ length: 20 }, (_, index) => fauxAssistantMessage(`answer ${index}`)));
+			const models = createModels();
+			models.setProvider(faux.provider);
+			let requests = 0;
+			type Heard = { onResponse?: (response: { status: number; headers: Record<string, string> }, model: unknown) => unknown; onProviderStreamEvent?: (event: unknown, model: unknown) => unknown };
+			const saying = (method: "stream" | "streamSimple") => (model: unknown, context: unknown, options: Heard | undefined) => {
+				const request = requests++;
+				if (request === 0) void options?.onResponse?.({ status: 200, headers: { "x-billed": "0.25" } }, model);
+				else if (request < 3) for (const billed of [9, 0.5]) void options?.onProviderStreamEvent?.({ usage: { cost: billed } }, model);
+				// The scripted provider counts tokens and charges nothing: charge its list price.
+				const out = createAssistantMessageEventStream();
+				void (async () => {
+					for await (const event of (models[method] as (...args: unknown[]) => AssistantMessageEventStream)(model, context, options)) {
+						if (event.type === "done") event.message.usage.cost = calculateCost(model as Parameters<typeof calculateCost>[0], event.message.usage);
+						out.push(event);
+					}
+				})();
+				return out;
+			};
+			const said: Record<string, unknown> = { stream: saying("stream"), streamSimple: saying("streamSimple") };
+			const told = new Proxy(models, {
+				get: (target, key) => {
+					if (typeof key === "string" && Object.hasOwn(said, key)) return said[key];
+					const value = Reflect.get(target, key, target) as unknown;
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+			return { models: told, registry: createRegistry(), model: { provider: "gateway", modelId: "m" } };
+		});
+	}
 	web = createHarbor({ connectionString: DATABASE_URL, name: "usage-web" });
 	await Promise.all([agents.start(), web.start()]);
 });
@@ -72,9 +117,12 @@ it("adds up a session with its agents and theirs, and says how full each context
 		expect(agent.cost).toBeCloseTo(stored.rows.reduce((sum, row) => sum + row.usage.cost.total, 0), 10);
 		expect(agent.tokens.total).toBe(stored.rows.reduce((sum, row) => sum + row.usage.totalTokens, 0));
 		expect(agent.context?.tokens).toBe(stored.rows.at(-1)?.usage.totalTokens);
-		expect(agent.models[agent.model as string]).toEqual({ cost: agent.cost, tokens: agent.tokens });
+		// Nobody said what it billed: the cost is the estimate, and what was billed is not known.
+		expect(agent.models[agent.model as string]).toEqual({ cost: agent.cost, estimated: agent.estimated, reported: null, tokens: agent.tokens });
+		expect(agent.estimated).toBeCloseTo(agent.cost, 10);
 	}
-	const { cost, tokens } = used.agents.reduce(addSpend, { cost: 0, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
+	expect(used.reported).toBeNull();
+	const { cost, tokens } = used.agents.reduce(addSpend, { cost: 0, estimated: 0, reported: null, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
 	expect({ cost: used.cost, tokens: used.tokens }).toEqual({ cost, tokens });
 	// Another session is not in it, and one that is not there has none.
 	expect(await web.sessions.get(newSessionId()).usage()).toBeUndefined();
@@ -119,4 +167,41 @@ it("reaches a chat's page as it changes, only if the endpoint shows it", { timeo
 		shown.close();
 		hidden.close();
 	}
+});
+
+it("keeps what a provider said it billed apart from the list price, and counts it where it was said", { timeout: 30_000 }, async () => {
+	const session = await web.sessions.create(`${PREFIX}billed`, { id: newSessionId() });
+	await session.ask("one");
+	const first = (await session.usage()) as SessionUsage;
+	// Said in a header: that is the cost, whatever the list price comes to.
+	expect(first.reported).toBe(0.25);
+	expect(first.cost).toBeCloseTo(0.25, 10);
+	expect(first.estimated).toBeGreaterThan(0);
+	expect(first.estimated).not.toBeCloseTo(0.25, 6);
+
+	await session.ask("two");
+	await session.ask("three");
+	// Said twice in a stream: the last one is the request's.
+	const said = (await session.usage()) as SessionUsage;
+	expect(said.reported).toBeCloseTo(1.25, 10);
+	expect(said.cost).toBeCloseTo(1.25, 10);
+
+	// Not said of the fourth: it counts at its list price, and what was said stays what it was.
+	await session.ask("four");
+	const mixed = (await session.usage()) as SessionUsage;
+	expect(mixed.reported).toBeCloseTo(1.25, 10);
+	expect(mixed.estimated).toBeGreaterThan(said.estimated);
+	expect(mixed.cost).toBeCloseTo(1.25 + (mixed.estimated - said.estimated), 10);
+	expect(mixed.agents[0]?.models["gateway/m"]).toMatchObject({ reported: mixed.reported, estimated: mixed.estimated, cost: mixed.cost });
+	// It is what limits count.
+	expect(await web.spent({ days: 1 })).toBeGreaterThanOrEqual(1.25);
+
+	// A model without a price is not free once its provider says what it billed.
+	const unpriced = await web.sessions.create(`${PREFIX}unpriced`, { id: newSessionId() });
+	await unpriced.ask("one");
+	expect(await unpriced.usage()).toMatchObject({ cost: 0.25, estimated: 0, reported: 0.25 });
+
+	// Deleting a session deletes what was said of it.
+	await web.sessions.delete(session.id);
+	expect((await (await testPool()).query("SELECT 1 FROM ph_reported WHERE session_id = $1", [session.id])).rowCount).toBe(0);
 });

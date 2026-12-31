@@ -96,6 +96,18 @@ describe("harbor", () => {
 		expect((await a.sessions.get(sessionId).transcript()).filter((line) => line.kind === "pi.user")).toHaveLength(users);
 	}, 30_000);
 
+	it("gives a session's entries whole, from a server that does not hold it", async () => {
+		const [a, b] = harbors as [Harbor, Harbor];
+		const session = await a.sessions.create(AGENT, { id: newSessionId() });
+		await session.ask("say hello");
+		const entries = await b.sessions.get(session.id).entries();
+		// The same conversation as the transcript, with each message itself where that has its text.
+		expect(entries.map((entry) => entry.id)).toEqual((await session.transcript()).map((line) => line.id));
+		const said = entries.filter((entry) => entry.kind === "pi.user" || entry.kind === "pi.assistant").map((entry) => (entry.model?.[0] as { role: string }).role);
+		expect(said).toEqual(["user", "assistant"]);
+		expect(await b.sessions.get(newSessionId()).entries()).toEqual([]);
+	}, 30_000);
+
 	it("a schedule can run an action instead of sending an input", async () => {
 		const [a, b] = harbors as [Harbor, Harbor];
 		const sessionId = newSessionId();

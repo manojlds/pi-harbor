@@ -88,6 +88,7 @@
 		"./durable/tools": "./src/re/tools.ts",
 		"./ai/models": "./src/re/models.ts",
 		"./ai/faux": "./src/re/faux.ts",
+		"./ai/openai-completions": "./src/re/openai-completions.ts",
 		"./schema": "./src/re/schema.ts",
 		"./context": "./src/re/context.ts",
 		"./ai/opencode-go": "./src/re/opencode-go.ts",
@@ -138,6 +139,10 @@
 			"./ai/faux": {
 				"types": "./dist/re/faux.d.ts",
 				"default": "./dist/re/faux.js"
+			},
+			"./ai/openai-completions": {
+				"types": "./dist/re/openai-completions.d.ts",
+				"default": "./dist/re/openai-completions.js"
 			},
 			"./schema": {
 				"types": "./dist/re/schema.d.ts",

@@ -375,7 +375,9 @@
 		$("meter").ariaLabel = `Context and cost: ${full ?? "unknown"} of the context used, ${dollars(usage.cost)} spent`;
 		const agents = usage.agents.length + usage.more;
 		const sum = (value, text) => el("div", {}, el("strong", { className: "num", textContent: value }), el("span", { className: "quiet", textContent: text }));
-		$("sums").replaceChildren(sum(dollars(usage.cost), `${own.maxCost === undefined ? "" : `of ${dollars(own.maxCost)} `}${agents === 1 ? "spent in this chat" : `spent by ${agents} agents`}`), sum(full ?? "–", own.context === undefined ? "context not known yet" : own.context.window ? `context, ${short.format(own.context.tokens)} of ${short.format(own.context.window)}` : `${short.format(own.context.tokens)} tokens in context`));
+		// What was billed, where the provider said it, beside the list price: they are not added.
+		const basis = usage.reported === null ? "by list price" : `${dollars(usage.reported)} billed, ${dollars(usage.estimated)} by list price`;
+		$("sums").replaceChildren(sum(dollars(usage.cost), `${own.maxCost === undefined ? "" : `of ${dollars(own.maxCost)} `}${agents === 1 ? "spent in this chat" : `spent by ${agents} agents`} (${basis})`), sum(full ?? "–", own.context === undefined ? "context not known yet" : own.context.window ? `context, ${short.format(own.context.tokens)} of ${short.format(own.context.window)}` : `${short.format(own.context.tokens)} tokens in context`));
 		const { input, output, cacheRead, cacheWrite, total } = usage.tokens;
 		$("tokens").replaceChildren(...[["Input (uncached)", input], ["Cache read", cacheRead], ["Cache write", cacheWrite], ["Output", output], ["Total", total]].flatMap(([name, n]) => [el("dt", { textContent: name }), el("dd", { textContent: count(n) })]));
 

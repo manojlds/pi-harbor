@@ -141,6 +141,14 @@ const MIGRATIONS: readonly string[] = [
 	// The trace a call or a task goes on in: what its telemetry gave whoever stored it.
 	// For a session, that of the call it took up last: what a scheduler such as Temporal goes on in when it runs it again.
 	"ALTER TABLE ph_calls ADD COLUMN IF NOT EXISTS trace text; ALTER TABLE ph_work ADD COLUMN IF NOT EXISTS trace text; ALTER TABLE ph_sessions ADD COLUMN IF NOT EXISTS trace text;",
+	// What the providers said each session's requests cost, by `provider/model`, and of how many requests they said it.
+	`CREATE TABLE IF NOT EXISTS ph_reported (
+		session_id text NOT NULL,
+		model text NOT NULL,
+		cost double precision NOT NULL,
+		requests integer NOT NULL,
+		PRIMARY KEY (session_id, model)
+	 );`,
 ];
 
 /** The schema version this code reads and writes: the number of steps in its history. */
@@ -214,6 +222,7 @@ async function deleteTreeOnce(pool: Pool, sessionId: string): Promise<{ found: b
 		}
 		// What it spent was spent, but a new session with its id has spent nothing.
 		await client.query("UPDATE ph_spend SET session_id = 'deleted:' || gen_random_uuid() WHERE session_id = ANY($1)", [sessions]);
+		await client.query("DELETE FROM ph_reported WHERE session_id = ANY($1)", [sessions]);
 		const claim = await client.query("DELETE FROM ph_sessions WHERE session_id = ANY($1)", [sessions]);
 		let found = claim.rowCount !== 0;
 		const running = await client.query<{ id: string }>("SELECT id FROM ph_work WHERE runs_in = ANY($1) AND status = 'working'", [sessions]);

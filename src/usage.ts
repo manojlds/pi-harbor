@@ -13,9 +13,14 @@ export interface TokenCounts {
 	readonly total: number;
 }
 
-/** What was spent. `cost` is in US dollars: what the provider said it billed if it says so, otherwise by the model's list price, 0 for a model without one. */
+/** What was spent, in US dollars. */
 export interface Spend {
+	/** The best figure there is: for each request what the provider said it billed if it said so, otherwise its list price. What limits count. */
 	readonly cost: number;
+	/** By the models' list prices alone, whatever was billed; 0 for a model without one. */
+	readonly estimated: number;
+	/** What the providers said they billed, for the requests they said it of. Null if they said it of none: not known, which is not free. */
+	readonly reported: number | null;
 	readonly tokens: TokenCounts;
 }
 
@@ -50,9 +55,11 @@ export interface SessionUsage extends Spend {
 	readonly agents: readonly AgentUsage[];
 }
 
-const NOTHING: Spend = { cost: 0, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+const NOTHING: Spend = { cost: 0, estimated: 0, reported: null, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 export const addSpend = (a: Spend, b: Spend): Spend => ({
 	cost: a.cost + b.cost,
+	estimated: a.estimated + b.estimated,
+	reported: a.reported === null && b.reported === null ? null : (a.reported ?? 0) + (b.reported ?? 0),
 	tokens: {
 		input: a.tokens.input + b.tokens.input,
 		output: a.tokens.output + b.tokens.output,
@@ -61,7 +68,7 @@ export const addSpend = (a: Spend, b: Spend): Spend => ({
 		total: a.tokens.total + b.tokens.total,
 	},
 });
-const spendOf = ({ input, output, cacheRead, cacheWrite, totalTokens, cost }: UsageState["models"][string]): Spend => ({ cost: cost.total, tokens: { input, output, cacheRead, cacheWrite, total: totalTokens } });
+const spendOf = ({ input, output, cacheRead, cacheWrite, totalTokens, cost }: UsageState["models"][string]): Spend => ({ cost: cost.total, estimated: cost.input + cost.output + cost.cacheRead + cost.cacheWrite, reported: null, tokens: { input, output, cacheRead, cacheWrite, total: totalTokens } });
 
 type Row = {
 	session_id: string;
@@ -71,6 +78,7 @@ type Row = {
 	status: "working" | "done" | "failed" | "cancelled" | null;
 	held: boolean | null;
 	ledgers: string[] | null;
+	reported: Record<string, number> | null;
 	usage: string | null;
 	provider: string | null;
 	model: string | null;
@@ -85,7 +93,7 @@ export async function usageOf(sql: Sql, sessionId: string): Promise<SessionUsage
 			SELECT $1::text AS session_id
 			UNION SELECT w.runs_in FROM ph_work w JOIN tree t ON w.session_id = t.session_id WHERE w.runs_in IS NOT NULL)
 		 SELECT t.session_id, coalesce(s.agent, last.agent) AS agent, first.session_id AS parent, first.label, last.status, last.held,
-		        ledger.ledgers, answer.usage, answer.provider, answer.model, m.context_window, s.max_cost
+		        ledger.ledgers, said.reported, answer.usage, answer.provider, answer.model, m.context_window, s.max_cost
 		 FROM tree t
 		 LEFT JOIN ph_sessions s ON s.session_id = t.session_id
 		 LEFT JOIN LATERAL (SELECT w.session_id, w.label, w.at FROM ph_work w WHERE w.runs_in = t.session_id AND t.session_id <> $1 AND w.session_id IN (SELECT session_id FROM tree) ORDER BY w.at, w.id LIMIT 1) first ON true
@@ -94,6 +102,7 @@ export async function usageOf(sql: Sql, sessionId: string): Promise<SessionUsage
 			SELECT array_agg(r.content) AS ledgers FROM ph_documents d
 			JOIN LATERAL (SELECT content FROM ph_revisions WHERE session_id = d.session_id AND document_id = d.id AND kind = 'base' ORDER BY seq DESC LIMIT 1) r ON true
 			WHERE d.session_id = t.session_id AND d.kind = 'pi.usage') ledger ON true
+		 LEFT JOIN LATERAL (SELECT json_object_agg(r.model, r.cost) AS reported FROM ph_reported r WHERE r.session_id = t.session_id) said ON true
 		 LEFT JOIN LATERAL (
 			SELECT e.said -> 'usage' ->> 'totalTokens' AS usage, e.said ->> 'provider' AS provider, e.said ->> 'model' AS model FROM (
 				SELECT record::json -> 'model' -> 0 AS said FROM ph_entries
@@ -120,6 +129,12 @@ export async function usageOf(sql: Sql, sessionId: string): Promise<SessionUsage
 					spent = addSpend(spent, spend);
 				}
 			}
+		}
+		// What was said of a model the ledger does not have (its request's commit was lost) still counts as said.
+		for (const [name, cost] of Object.entries(row.reported ?? {})) {
+			const had = Object.hasOwn(models, name) ? (models[name] as Spend) : NOTHING;
+			Object.defineProperty(models, name, { value: { ...had, reported: cost }, enumerable: true, configurable: true, writable: true });
+			spent = { ...spent, reported: (spent.reported ?? 0) + cost };
 		}
 		return {
 			sessionId: row.session_id,

@@ -314,6 +314,12 @@ export class JournalFeed {
 		return { get value() { return watched.view; }, stop };
 	}
 
+	/** The root conversation's entries as stored now, oldest first, read without claiming the session. */
+	async entries(sessionId: string): Promise<EntryRecord[]> {
+		const found = await this.#options.pool.query<{ record: string }>("SELECT record FROM ph_entries WHERE session_id = $1 AND conversation_id = $2 ORDER BY id", [sessionId, ROOT_CONVERSATION_ID]);
+		return found.rows.map((row) => JSON.parse(row.record) as EntryRecord);
+	}
+
 	/** A session as stored now, read without claiming it. */
 	async snapshot(sessionId: string): Promise<Extract<FeedEvent, { type: "snapshot" }>> {
 		const followed = this.#followers.get(sessionId) ?? new Follower(this.#options.pool, sessionId);

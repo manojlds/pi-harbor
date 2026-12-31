@@ -3,6 +3,7 @@ import pg from "pg";
 import { type Blobs, postgresBlobs } from "./blobs.ts";
 import { type FeedEvent, JournalFeed, type Listener, type SessionView, type SessionWatch } from "./feed.ts";
 import type { JsonValue } from "@earendil-works/chord/json";
+import type { EntryRecord } from "@earendil-works/pi-durable";
 import { ABORT_KIND, type AgentFactory, type Answer, ASK_KIND, CALLS_CHANNEL, DONE_CHANNEL, INPUT_KIND, SessionHost, WAITING } from "./host.ts";
 import { removeSchedule, type Schedule, setSchedule } from "./schedules.ts";
 import { Notifier } from "./notify.ts";
@@ -12,6 +13,7 @@ import { checkRunLimits, getTasks, limitsRuns, listTasks, newTaskId, type RunLim
 import type { TranscriptLine } from "./transcript.ts";
 import { type SessionUsage, usageOf } from "./usage.ts";
 import { checkSpending, type Spending, spentIn } from "./spending.ts";
+import type { ReportedCost } from "./reported-cost.ts";
 import { type HarborTelemetry, traceOf } from "./telemetry.ts";
 import type { TraceContent } from "./trace-content.ts";
 
@@ -67,6 +69,11 @@ export interface HarborOptions {
 	readonly traceContent?: boolean | TraceContent;
 	/** What users, and all together, may spend. Holds for the agents this server runs: give all servers the same. For one session, see an agent's `maxCost`. */
 	readonly spending?: Spending;
+	/**
+	 * Where a request's billed price is, for a service that says it and that Pi AI does not read it from, such as a
+	 * gateway of your own. It then counts in place of the list price, and is kept apart as `usage().reported`.
+	 */
+	readonly reportedCost?: ReportedCost;
 }
 
 export interface SessionInfo {
@@ -147,6 +154,12 @@ export interface Session {
 	watch(listener: () => void): Promise<SessionWatch>;
 	/** The root conversation as stored now. */
 	transcript(): Promise<TranscriptLine[]>;
+	/**
+	 * The root conversation's entries as stored now, whole and oldest first: where `transcript()` has a message's text,
+	 * `model` here has the message itself, with its thinking, its tool calls and their results. For an app that shows
+	 * more of a conversation than its text.
+	 */
+	entries(): Promise<EntryRecord[]>;
 	info(): Promise<SessionInfo | undefined>;
 	/**
 	 * What the session and every agent under it spent, in tokens and dollars, by agent; and how full each one's context
@@ -261,6 +274,7 @@ export class Harbor {
 			idleMs: this.#options.idleMs,
 			maxSessions: this.#options.maxSessions,
 			spending: this.#options.spending,
+			reportedCost: this.#options.reportedCost,
 			atOnce: this.#options.atOnce,
 			telemetry: this.#options.telemetry,
 			traceContent: this.#options.traceContent,
@@ -392,6 +406,7 @@ export class Harbor {
 			follow: (listener) => this.#feed.follow(id, listener),
 			watch: (listener) => this.#feed.watch(id, listener),
 			transcript: async () => (await this.#feed.snapshot(id)).transcript,
+			entries: () => this.#feed.entries(id),
 			info: () => this.#info(id),
 			usage: () => usageOf(this.pool, id),
 		}),

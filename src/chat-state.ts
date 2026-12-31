@@ -50,13 +50,17 @@ export interface ChatAgentUsage {
 	readonly context?: { readonly tokens: number; readonly window?: number };
 	/** US dollars it may spend with the agents under it. */
 	readonly maxCost?: number;
-	/** US dollars. */
+	/** US dollars: what was billed where the provider said it, otherwise by list price. */
 	readonly cost: number;
+	/** US dollars by list price alone. */
+	readonly estimated: number;
+	/** US dollars the providers said they billed; null if they said none. */
+	readonly reported: number | null;
 	readonly tokens: { readonly input: number; readonly output: number; readonly cacheRead: number; readonly cacheWrite: number; readonly total: number };
 }
 
 /** What the chat spent, with every agent under it. */
-export interface ChatUsage extends Pick<ChatAgentUsage, "cost" | "tokens"> {
+export interface ChatUsage extends Pick<ChatAgentUsage, "cost" | "estimated" | "reported" | "tokens"> {
 	/** The chat's own agent first, then the latest started, at most 50 in all, oldest first. The totals count all. */
 	readonly agents: readonly ChatAgentUsage[];
 	/** How many more there are. */

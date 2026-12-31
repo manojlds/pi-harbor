@@ -1,6 +1,6 @@
 import { createHarbor, type Harbor } from "../src/index.ts";
 import { defineAgents } from "./agents.ts";
-import { chosenModel } from "./models.ts";
+import { chosenModel, reportedCost } from "./models.ts";
 import { startTelemetry } from "./telemetry.ts";
 
 /** What the server and the workers have in common: the database, the limits, the agents, and where traces go. */
@@ -12,6 +12,7 @@ export async function openHarbor(name: string): Promise<Harbor & { /** After `st
 		name,
 		atOnce: { perUser: 5, total: 20 },
 		spending: { total: { usd: 5, days: 1 } },
+		reportedCost: reportedCost(),
 		telemetry: tracing.telemetry,
 		// What was said, in the traces too: for a dashboard on this machine. Elsewhere, think about who can read them.
 		traceContent: process.env.TRACE_CONTENT === "1",
