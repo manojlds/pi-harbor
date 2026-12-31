@@ -108,11 +108,14 @@ describe("harbor", () => {
 		// The model was never asked, and each due time ran the action once.
 		const transcript = await a.sessions.get(sessionId).transcript();
 		expect(transcript.filter((line) => line.kind === "pi.user")).toHaveLength(0);
-		const calls = await a.pool.query<{ n: string; runs: string }>(
-			"SELECT count(*) AS n, count(DISTINCT request_id) AS runs FROM ph_calls WHERE session_id = $1 AND kind = 'note' AND status = 'done'",
-			[sessionId],
-		);
-		expect(Number(calls.rows[0]?.n)).toBe(await notes());
+		// A run that was under way when the schedule was removed has written its note before its call is marked done: wait for it.
+		const calls = await until("the last run to finish", async () => {
+			const found = await a.pool.query<{ n: string; runs: string }>(
+				"SELECT count(*) AS n, count(DISTINCT request_id) AS runs FROM ph_calls WHERE session_id = $1 AND kind = 'note' AND status = 'done'",
+				[sessionId],
+			);
+			return Number(found.rows[0]?.n) === (await notes()) ? found : false;
+		});
 		expect(calls.rows[0]?.n).toBe(calls.rows[0]?.runs);
 	}, 30_000);
 
