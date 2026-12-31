@@ -47,7 +47,9 @@
 		"@earendil-works/pi-durable": "1.11.0",
 		"@earendil-works/pi-env": "1.11.0",
 		"@earendil-works/pi-schema": "1.11.0",
+		"@earendil-works/pi-telemetry": "1.11.0",
 		"@modelcontextprotocol/server": "^2.6.0",
+		"@opentelemetry/api": "^1.9.0",
 		"@temporalio/activity": "^1.28.0",
 		"@temporalio/client": "^1.28.0",
 		"@temporalio/worker": "^1.28.0",
@@ -60,8 +62,13 @@
 		"@earendil-works/pi-durable": "1.11.0",
 		"@earendil-works/pi-env": "1.11.0",
 		"@earendil-works/pi-schema": "1.11.0",
+		"@earendil-works/pi-telemetry": "1.11.0",
 		"@modelcontextprotocol/client": "2.6.0",
 		"@modelcontextprotocol/server": "2.6.0",
+		"@opentelemetry/api": "^1.10.0",
+		"@opentelemetry/context-async-hooks": "^3.2.0",
+		"@opentelemetry/sdk-node": "^0.303.0",
+		"@opentelemetry/sdk-trace": "3.2.0",
 		"@temporalio/activity": "1.28.0",
 		"@temporalio/client": "1.28.0",
 		"@temporalio/testing": "1.28.0",
@@ -93,7 +100,9 @@
 		"./dev": "./src/dev/server.ts",
 		"./temporal": "./src/temporal/dispatcher.ts",
 		"./temporal/worker": "./src/temporal/worker.ts",
-		"./ai/providers": "./src/re/providers.ts"
+		"./ai/providers": "./src/re/providers.ts",
+		"./otel": "./src/otel.ts",
+		"./telemetry": "./src/re/telemetry.ts"
 	},
 	"publishConfig": {
 		"access": "public",
@@ -181,11 +190,22 @@
 			"./ai/providers": {
 				"types": "./dist/re/providers.d.ts",
 				"default": "./dist/re/providers.js"
+			},
+			"./otel": {
+				"types": "./dist/otel.d.ts",
+				"default": "./dist/otel.js"
+			},
+			"./telemetry": {
+				"types": "./dist/re/telemetry.d.ts",
+				"default": "./dist/re/telemetry.js"
 			}
 		}
 	},
 	"peerDependenciesMeta": {
 		"@modelcontextprotocol/server": {
+			"optional": true
+		},
+		"@opentelemetry/api": {
 			"optional": true
 		},
 		"@temporalio/activity": {

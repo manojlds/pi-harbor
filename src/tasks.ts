@@ -6,6 +6,7 @@ import type { SignalKey, SignalState, SignalToken, TaskId } from "@earendil-work
 import { bool, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { ClientBase, Pool } from "pg";
 import { ABORT_KIND, CALLS_CHANNEL, DONE_CHANNEL, INPUT_KIND, REPORT, SIGNAL_KIND, TASK_KIND } from "./host.ts";
+import { type HarborTelemetry, traceOf } from "./telemetry.ts";
 
 type Sql = Pick<ClientBase, "query">;
 type JsonObject = { readonly [key: string]: JsonValue };
@@ -114,7 +115,7 @@ export interface HeldTasks {
 	 * Start a task and go on without it. When it ends, its outcome arrives as an input to this session, with
 	 * `data: { taskId }`. Stopping this session's run does not stop it. Returns its id.
 	 */
-	background(api: Pick<Waiter, "taskId">, key: string, task: TaskSpec): Promise<string>;
+	background(api: Pick<Waiter, "taskId">, key: string, task: TaskSpec, /** The tool call's, for the task to go on in its trace. */ context?: Context): Promise<string>;
 	/** Cancel tasks this call started with `run`: for a tool's `cancel`, so they stop at once and not only when they are found to be stray. */
 	cancel(api: Pick<Waiter, "taskId">, keys: readonly string[], /** Also cancel what still waits for its turn in this group, first, so that none of it starts in the place of these. */ groupId?: string): Promise<void>;
 }
@@ -133,6 +134,8 @@ export interface StartOptions {
 	readonly group?: TaskGroup;
 	/** It takes its turn under the harbor's `RunLimits`. */
 	readonly limited?: boolean;
+	/** The trace it goes on in, as `traceOf` gives it. */
+	readonly trace?: string | null;
 }
 
 /**
@@ -157,7 +160,7 @@ export const checkRunLimits = ({ perUser, total }: RunLimits): void => {
 export const limitsRuns = (limits: RunLimits | undefined): boolean => limits?.perUser !== undefined || limits?.total !== undefined;
 
 /** Store a task and, for an agent, its session and input, in one statement. One that exists is left as it is. */
-export async function startTask(sql: Sql, task: TaskSpec, { id, sessionId, notify, owner, meta, group, limited = false }: StartOptions): Promise<void> {
+export async function startTask(sql: Sql, task: TaskSpec, { id, sessionId, notify, owner, meta, group, limited = false, trace = null }: StartOptions): Promise<void> {
 	if (task.agent === undefined && (task.kind === "agent" || task.kind === "")) throw new Error(`A task's kind cannot be "${task.kind}"`);
 	const input = task.agent === undefined ? (task.data ?? null) : { content: task.content, ...(task.data === undefined ? {} : { data: task.data }) };
 	if (task.agent !== undefined && task.session !== undefined) {
@@ -170,12 +173,12 @@ export async function startTask(sql: Sql, task: TaskSpec, { id, sessionId, notif
 		`WITH starter AS (SELECT 1 FROM ph_sessions WHERE session_id = $2 FOR KEY SHARE),
 		 parent AS (SELECT coalesce((SELECT max(depth) FROM ph_work WHERE runs_in = $2), 0) + 1 AS depth),
 		 new AS (
-			INSERT INTO ph_work (id, session_id, kind, agent, label, input, waiter, key, notify, owner, meta, runs_in, group_id, at_once, held, user_id, depth)
-			SELECT $1, $2, $3, $4, $5, $6, $7::bigint, $8, $9, $11, $12, $13, $14, $15::integer, $14::text IS NOT NULL OR $16, coalesce($11, (SELECT user_id FROM ph_sessions WHERE session_id = $2)), depth FROM parent WHERE depth <= $10::bigint AND ($2::text IS NULL OR EXISTS (SELECT 1 FROM starter))
-			ON CONFLICT (id) DO NOTHING RETURNING id, agent, input, runs_in, held),
+			INSERT INTO ph_work (id, session_id, kind, agent, label, input, waiter, key, notify, owner, meta, runs_in, group_id, at_once, held, user_id, trace, depth)
+			SELECT $1, $2, $3, $4, $5, $6, $7::bigint, $8, $9, $11, $12, $13, $14, $15::integer, $14::text IS NOT NULL OR $16, coalesce($11, (SELECT user_id FROM ph_sessions WHERE session_id = $2)), $17, depth FROM parent WHERE depth <= $10::bigint AND ($2::text IS NULL OR EXISTS (SELECT 1 FROM starter))
+			ON CONFLICT (id) DO NOTHING RETURNING id, agent, input, runs_in, held, trace),
 		 made AS (INSERT INTO ph_sessions (session_id, agent) SELECT runs_in, agent FROM new WHERE agent IS NOT NULL AND NOT held ON CONFLICT DO NOTHING),
 		 sent AS (
-			INSERT INTO ph_calls (session_id, request_id, kind, input) SELECT runs_in, id, '${TASK_KIND}', input FROM new WHERE agent IS NOT NULL AND NOT held
+			INSERT INTO ph_calls (session_id, request_id, kind, input, trace) SELECT runs_in, id, '${TASK_KIND}', input, trace FROM new WHERE agent IS NOT NULL AND NOT held
 			RETURNING session_id)
 		 -- Servers look for held tasks whose turn has come when they are called.
 		 SELECT depth, (SELECT pg_notify('${CALLS_CHANNEL}', CASE WHEN held THEN '' ELSE runs_in END) FROM new WHERE agent IS NOT NULL) FROM parent`,
@@ -196,6 +199,7 @@ export async function startTask(sql: Sql, task: TaskSpec, { id, sessionId, notif
 			group?.id ?? null,
 			group?.atOnce ?? null,
 			limited && task.agent !== undefined,
+			trace,
 		],
 	);
 	if (sessionId !== undefined && (started.rows[0]?.depth ?? 0) > MAX_DEPTH) throw new Error(`Tasks are nested more than ${MAX_DEPTH} deep`);
@@ -280,9 +284,9 @@ export async function startHeld(pool: Pool, limits: RunLimits = {}, onerror: (er
 				 new AS (
 					UPDATE ph_work SET held = false WHERE status = 'working' AND held
 					  AND id IN (SELECT id FROM allowed WHERE $3::integer IS NULL OR place <= $3::integer - (SELECT coalesce(sum(runs), 0) FROM busy))
-					RETURNING id, agent, input, runs_in),
+					RETURNING id, agent, input, runs_in, trace),
 				 made AS (INSERT INTO ph_sessions (session_id, agent) SELECT runs_in, agent FROM new ON CONFLICT DO NOTHING),
-				 sent AS (INSERT INTO ph_calls (session_id, request_id, kind, input) SELECT runs_in, id, '${TASK_KIND}', input FROM new RETURNING session_id)
+				 sent AS (INSERT INTO ph_calls (session_id, request_id, kind, input, trace) SELECT runs_in, id, '${TASK_KIND}', input, trace FROM new RETURNING session_id)
 				 SELECT pg_notify('${CALLS_CHANNEL}', session_id) FROM sent`,
 				[limitsRuns(limits), JSON.stringify(limitOf), total ?? null],
 			);
@@ -313,18 +317,19 @@ export async function settleTask(sql: Sql, id: string, outcome: TaskOutcome, hel
 			UPDATE ph_work w SET status = $2, outcome = $3, settled_at = now()
 			WHERE id = $1 AND status = 'working'
 			  AND ($5::bigint IS NULL OR EXISTS (SELECT 1 FROM ph_sessions s WHERE s.session_id = w.session_id AND s.epoch = $5))
-			RETURNING id, session_id, runs_in, label, waiter, key, notify, held),
+			RETURNING id, session_id, runs_in, label, waiter, key, notify, held, trace),
 		 told AS (
-			INSERT INTO ph_calls (session_id, request_id, kind, input)
+			INSERT INTO ph_calls (session_id, request_id, kind, input, trace)
 			SELECT session_id, '${REPORT}' || id,
 				CASE notify WHEN 'signal' THEN '${SIGNAL_KIND}' ELSE '${INPUT_KIND}' END,
 				CASE notify WHEN 'signal' THEN json_build_object('waiter', waiter, 'key', key, 'id', id)::text
-					ELSE json_build_object('content', 'Background task "' || label || '" ' || $4::text, 'data', json_build_object('taskId', id))::text END
+					ELSE json_build_object('content', 'Background task "' || label || '" ' || $4::text, 'data', json_build_object('taskId', id))::text END,
+				trace
 			FROM ended WHERE notify IS NOT NULL AND EXISTS (SELECT 1 FROM ph_sessions s WHERE s.session_id = ended.session_id)
 			ON CONFLICT (session_id, request_id) DO NOTHING RETURNING session_id),
 		 stopped AS (
-			INSERT INTO ph_calls (session_id, request_id, kind, input)
-			SELECT runs_in, 'cancel:' || id, '${ABORT_KIND}', json_build_object('task', id)::text FROM ended WHERE runs_in IS NOT NULL AND NOT held AND $2 = 'cancelled'
+			INSERT INTO ph_calls (session_id, request_id, kind, input, trace)
+			SELECT runs_in, 'cancel:' || id, '${ABORT_KIND}', json_build_object('task', id)::text, trace FROM ended WHERE runs_in IS NOT NULL AND NOT held AND $2 = 'cancelled'
 			ON CONFLICT (session_id, request_id) DO NOTHING RETURNING session_id)
 		 SELECT pg_notify('${DONE_CHANNEL}', id) FROM ended
 		 UNION ALL SELECT pg_notify('${CALLS_CHANNEL}', session_id) FROM told
@@ -388,7 +393,7 @@ async function cancelQueued(pool: Pool, groupId: string): Promise<void> {
 	for (const { id } of queued.rows) await settleTask(pool, id, { status: "cancelled", reason: "aborted" });
 }
 
-export function heldTasks(sql: Pool, sessionId: string, limited = false): HeldTasks {
+export function heldTasks(sql: Pool, sessionId: string, limited = false, telemetry?: HarborTelemetry): HeldTasks {
 	return {
 		run: async <K extends string>(api: Waiter, tasks: Readonly<Record<K, TaskSpec>>, context: Context, options: { readonly timeoutMs?: number; readonly group?: TaskGroup } = {}) => {
 			const ids = new Map<K, string>();
@@ -398,7 +403,7 @@ export function heldTasks(sql: Pool, sessionId: string, limited = false): HeldTa
 				ids.set(key, id);
 				const state = await api.readSignal(TaskSettled, key, context);
 				if (state === undefined) {
-					const start = { id, sessionId, notify: { waiter: api.taskId, key }, limited };
+					const start = { id, sessionId, notify: { waiter: api.taskId, key }, limited, trace: traceOf(telemetry, context.telemetry) };
 					if (options.group !== undefined && task.agent !== undefined) await startInGroup(sql, task, { ...start, group: options.group });
 					else await startTask(sql, task, start);
 					waiting.push(key);
@@ -415,9 +420,9 @@ export function heldTasks(sql: Pool, sessionId: string, limited = false): HeldTa
 			for (const [key, id] of ids) outcomes[key] = ended.get(id)?.outcome ?? { status: "failed", reason: "gone" };
 			return { outcomes };
 		},
-		background: async (api, key, task) => {
+		background: async (api, key, task, context) => {
 			const id = taskIdOf(sessionId, api.taskId, key);
-			await startTask(sql, task, { id, sessionId, notify: "input", limited });
+			await startTask(sql, task, { id, sessionId, notify: "input", limited, trace: traceOf(telemetry, context?.telemetry) });
 			return id;
 		},
 		cancel: async (api, keys, groupId) => {
@@ -433,7 +438,7 @@ type WithTasks = { readonly tasks: HeldTasks };
 /** What a tool that hands a task to an agent does: start it, and say so or wait for its answer. */
 export async function delegated(session: WithTasks, spec: AgentTask, who: string, background: boolean, timeoutMs: number | undefined, api: Waiter, context: Context): Promise<Park | { output: { type: "text"; text: string }[]; isError?: boolean }> {
 	if (background) {
-		await session.tasks.background(api, "background", spec);
+		await session.tasks.background(api, "background", spec, context);
 		return { output: [{ type: "text", text: `${who} is working on it in the background. Its answer will arrive as a message, which starts a new turn for you. If only that is left to wait for, end your turn now with a short word to the user: do not ask them anything, start the same work again, or do it yourself.` }] };
 	}
 	const ran = await session.tasks.run(api, { task: spec }, context, { timeoutMs });

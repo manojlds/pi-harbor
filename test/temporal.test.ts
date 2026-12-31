@@ -1,4 +1,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { TestWorkflowEnvironment } from "@temporalio/testing";
 import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
@@ -26,8 +29,8 @@ const until = async <T>(what: string, check: () => Promise<T | undefined | false
 		await new Promise((resolve) => setTimeout(resolve, 50));
 	}
 };
-const startWorker = async (name: string): Promise<ChildProcess> => {
-	const child = spawn(process.execPath, [fileURLToPath(new URL("./temporal-worker.ts", import.meta.url))], { env: { ...process.env, NAME: name, PREFIX, TEMPORAL: temporal.address }, stdio: ["ignore", "pipe", "pipe"] });
+const startWorker = async (name: string, /** A file for the spans it records. */ spans?: string): Promise<ChildProcess> => {
+	const child = spawn(process.execPath, [fileURLToPath(new URL("./temporal-worker.ts", import.meta.url))], { env: { ...process.env, NAME: name, PREFIX, TEMPORAL: temporal.address, ...(spans === undefined ? {} : { SPANS: spans }) }, stdio: ["ignore", "pipe", "pipe"] });
 	workers.push(child);
 	let said = "";
 	child.stderr?.on("data", (chunk) => (said += chunk));
@@ -196,4 +199,30 @@ it("needs agents on workers", () => {
 	const none = createHarbor({ connectionString: DATABASE_URL, name: "none" });
 	defineTaskAgents(none, PREFIX);
 	expect(() => startTemporalDispatcher(none, { client: temporal.client, taskQueue: "x" })).toThrow('on: "workers"');
+});
+
+it("records each attempt as a span in the trace of the work it ran", { timeout: 60_000 }, async () => {
+	const file = join(mkdtempSync(join(tmpdir(), "pi-harbor-spans-")), "spans.jsonl");
+	type Recorded = { name: string; traceId: string; attributes: Record<string, unknown> };
+	const spans = (): Recorded[] => (existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as Recorded) : []);
+	await startWorker("w1", file);
+	const id = await start("delegate worker traced", "lead");
+	expect(await ends(id)).toMatchObject({ status: "done" });
+	const [task] = await harbor().tasks.list({ under: id });
+	const worker = task?.runsIn as string;
+	const of = (name: string) => spans().filter((span) => span.name === name && span.attributes["pi.harbor.session.id"] === worker);
+	const [attempt] = await until("the worker's attempt", async () => (of("pi.harbor.temporal.activity").length > 0 ? of("pi.harbor.temporal.activity") : undefined));
+	expect(attempt?.attributes).toMatchObject({
+		"pi.harbor.temporal.activity": "runHarborSession",
+		"pi.harbor.temporal.workflow.id": `${ID}${worker}`,
+		"pi.harbor.temporal.attempt": 1,
+		"pi.harbor.temporal.task_queue": PREFIX,
+		"pi.harbor.outcome": "idle",
+	});
+	expect(typeof attempt?.attributes["pi.harbor.temporal.run.id"]).toBe("string");
+	// The same trace as the run itself, which is that of the lead's tool call that started it.
+	const [call] = of("pi.harbor.call");
+	expect(attempt?.traceId).toBe(call?.traceId);
+	expect(spans().some((span) => span.name === "pi.durable.phase" && span.traceId === call?.traceId && Object.values(span.attributes).includes("delegate"))).toBe(true);
+	expect(errors).toEqual([]);
 });

@@ -12,6 +12,8 @@ import { checkRunLimits, getTasks, limitsRuns, listTasks, newTaskId, type RunLim
 import type { TranscriptLine } from "./transcript.ts";
 import { type SessionUsage, usageOf } from "./usage.ts";
 import { checkSpending, type Spending, spentIn } from "./spending.ts";
+import { type HarborTelemetry, traceOf } from "./telemetry.ts";
+import type { TraceContent } from "./trace-content.ts";
 
 export interface HarborOptions {
 	/** The Postgres every server of this harbor shares. */
@@ -51,6 +53,18 @@ export interface HarborOptions {
 	readonly log?: (event: string, fields: Record<string, unknown>) => void;
 	/** How many agents work at once on tasks, per user and in all; chats themselves are always answered. Give all servers the same. For how much one server takes on, see `maxSessions`. */
 	readonly atOnce?: RunLimits;
+	/**
+	 * Where traces go, such as `otelTelemetry()` from `pi-harbor/otel`: the harbor's own spans, and Pi Durable's and Pi
+	 * AI's of every session. A run goes on in the trace of what sent its input or started its task, on whichever server.
+	 * Spans hold ids and names, never what was said. Give all servers one. Default: nothing is traced.
+	 */
+	readonly telemetry?: HarborTelemetry;
+	/**
+	 * Put what is said into the traces too: each model request's new messages (the user's, the results of tools) and the
+	 * model's answer with its thinking and tool calls, so that a trace is the whole trajectory. **Whoever can read your
+	 * traces can then read your users' conversations.** Default false: ids only.
+	 */
+	readonly traceContent?: boolean | TraceContent;
 	/** What users, and all together, may spend. Holds for the agents this server runs: give all servers the same. For one session, see an agent's `maxCost`. */
 	readonly spending?: Spending;
 }
@@ -248,6 +262,8 @@ export class Harbor {
 			maxSessions: this.#options.maxSessions,
 			spending: this.#options.spending,
 			atOnce: this.#options.atOnce,
+			telemetry: this.#options.telemetry,
+			traceContent: this.#options.traceContent,
 			log: this.#options.log,
 		});
 		this.#host.start();
@@ -284,15 +300,25 @@ export class Harbor {
 		return this.#host.run(sessionId, options.signal);
 	}
 
-	/** Sessions of these agents that have work and are on no server, but for `except`. `epoch` is another each time a server takes one up. */
-	async waiting(agents: readonly string[], options: { readonly limit?: number; readonly except?: readonly { readonly id: string; readonly epoch: number }[] } = {}): Promise<{ id: string; agent: string; epoch: number }[]> {
+	/** Where this harbor's traces go, if anywhere. */
+	get telemetry(): HarborTelemetry | undefined {
+		return this.#options.telemetry;
+	}
+
+	/**
+	 * Sessions of these agents that have work and are on no server, but for `except`. `epoch` is another each time a server
+	 * takes one up. `trace` is what its work goes on in: that of the oldest call that waits, or of the last it took up.
+	 */
+	async waiting(agents: readonly string[], options: { readonly limit?: number; readonly except?: readonly { readonly id: string; readonly epoch: number }[] } = {}): Promise<{ id: string; agent: string; epoch: number; trace: string | null }[]> {
 		const { limit = 100, except = [] } = options;
-		const found = await this.pool.query<{ session_id: string; agent: string; epoch: string }>(
-			`SELECT c.session_id, c.agent, c.epoch FROM ph_sessions c
+		const found = await this.pool.query<{ session_id: string; agent: string; epoch: string; trace: string | null }>(
+			`SELECT c.session_id, c.agent, c.epoch,
+			        coalesce((SELECT i.trace FROM ph_calls i WHERE i.session_id = c.session_id AND i.status = 'pending' ORDER BY i.id LIMIT 1), c.trace) AS trace
+			 FROM ph_sessions c
 			 WHERE c.agent = ANY($1) AND ${WAITING} AND NOT EXISTS (SELECT 1 FROM unnest($3::text[], $4::bigint[]) AS x(id, epoch) WHERE x.id = c.session_id AND x.epoch = c.epoch) LIMIT $2`,
 			[agents, limit, except.map((each) => each.id), except.map((each) => each.epoch)],
 		);
-		return found.rows.map((row) => ({ id: row.session_id, agent: row.agent, epoch: Number(row.epoch) }));
+		return found.rows.map((row) => ({ id: row.session_id, agent: row.agent, epoch: Number(row.epoch), trace: row.trace }));
 	}
 
 	/** Called when a session may have got work, but not for every one: ask `waiting()` now and then as well. Returns the function that stops it. */
@@ -395,7 +421,7 @@ export class Harbor {
 			options: { id?: string; on?: Sql; /** Whose it is, and anything to keep with it: `get` and `list` give them back. */ owner?: string; meta?: JsonValue } = {},
 		): Promise<string> => {
 			const id = options.id ?? newTaskId();
-			await startTask(options.on ?? this.pool, task, { id, owner: options.owner, meta: options.meta, limited: limitsRuns(this.#options.atOnce) });
+			await startTask(options.on ?? this.pool, task, { id, owner: options.owner, meta: options.meta, limited: limitsRuns(this.#options.atOnce), trace: traceOf(this.#options.telemetry) });
 			if (options.on === undefined) this.#host?.kick();
 			return id;
 		},
@@ -458,12 +484,12 @@ export class Harbor {
 	async #store(sessionId: string, kind: string, input: unknown, requestId: string, on?: Sql): Promise<string> {
 		const stored = await (on ?? this.pool).query<{ id: string }>(
 			`WITH new AS (
-				INSERT INTO ph_calls (session_id, request_id, kind, input)
-				SELECT $1, $2, $3, $4 WHERE EXISTS (SELECT 1 FROM ph_sessions WHERE session_id = $1)
+				INSERT INTO ph_calls (session_id, request_id, kind, input, trace)
+				SELECT $1, $2, $3, $4, $5 WHERE EXISTS (SELECT 1 FROM ph_sessions WHERE session_id = $1)
 				ON CONFLICT (session_id, request_id) DO NOTHING RETURNING id)
 			 SELECT id, pg_notify('${CALLS_CHANNEL}', $1::text) FROM new
 			 UNION ALL SELECT id, NULL FROM ph_calls WHERE session_id = $1 AND request_id = $2`,
-			[sessionId, requestId, kind, JSON.stringify(input ?? null)],
+			[sessionId, requestId, kind, JSON.stringify(input ?? null), traceOf(this.#options.telemetry)],
 		);
 		const id = stored.rows[0]?.id;
 		if (id === undefined) throw new Error(`No session ${sessionId}`);

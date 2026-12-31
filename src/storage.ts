@@ -138,6 +138,9 @@ const MIGRATIONS: readonly string[] = [
 	// Whom a task is for: its owner, or the user of the session that started it.
 	`ALTER TABLE ph_work ADD COLUMN IF NOT EXISTS user_id text;
 	 CREATE INDEX IF NOT EXISTS ph_work_busy ON ph_work (user_id) WHERE status = 'working' AND agent IS NOT NULL;`,
+	// The trace a call or a task goes on in: what its telemetry gave whoever stored it.
+	// For a session, that of the call it took up last: what a scheduler such as Temporal goes on in when it runs it again.
+	"ALTER TABLE ph_calls ADD COLUMN IF NOT EXISTS trace text; ALTER TABLE ph_work ADD COLUMN IF NOT EXISTS trace text; ALTER TABLE ph_sessions ADD COLUMN IF NOT EXISTS trace text;",
 ];
 
 /** The schema version this code reads and writes: the number of steps in its history. */

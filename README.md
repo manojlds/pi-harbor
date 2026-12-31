@@ -159,6 +159,8 @@ partial answer every 100 ms, which is how finely a stream shows it (Durable's de
   is announced with `NOTIFY`; the feed reads a followed session's tables and sends a snapshot, then one event per
   commit that added entries, with the `pi.live` document (the answer being generated, the running tools) when it
   changed. It keeps nothing of the session but the seq its clients were told up to.
+- **`src/telemetry.ts`**, **`src/otel.ts`**: a call and a task are stored with the trace they go on in; the server that takes
+  one up starts its spans under it. `otelTelemetry` is Pi's telemetry contract on OpenTelemetry's API.
 - **`src/tasks.ts`**: tasks are rows of `ph_work`. Ending one and storing the call that wakes who waits (`ph.signal`)
   are one statement; the server holding that session, or the next to claim it, delivers it to the sleeping tool call.
 - **`test/demo-server.ts`**: an HTTP server on the API. **`test/demo-agent.ts`**: a scripted model, a slow `wait` tool, and
@@ -381,7 +383,7 @@ await worker.run(); // until SIGTERM
 `openHarbor` is [the same as above](#chat-servers-and-task-servers). [`example/`](example/README.md) has all of it to run.
 
 - **Temporal decides where and when** a session runs, sees that a worker died and tries again. **Postgres keeps the session**
-  as always: Temporal gets its id and the agent's name, nothing anyone said. A run that moves goes on at the step it was at.
+  as always: Temporal gets its id, the agent's name and the id of its [trace](#traces), nothing anyone said. A run that moves goes on at the step it was at.
 - Each piece of work is one workflow, `pi-harbor:<session id>`, with one activity. An agent that waits for others or for
   people has no workflow meanwhile, and gets another when it goes on.
 - **Cancelling** a workflow in Temporal stops the agent. Terminating it does not: its session still has work, and gets
@@ -495,6 +497,60 @@ await harbor.spent({ days: 1, user });   // what counts towards it
 - **Days** are UTC, and today counts as one: `days: 1` starts afresh at midnight UTC.
 - Only what has a price counts: a model that costs 0 is never limited. Deleting a chat gives nothing back.
 - Each server applies its own `spending` to the sessions it runs, so give all servers the same.
+
+## Traces
+
+```sh
+npm install @opentelemetry/api @opentelemetry/sdk-node
+```
+
+```ts
+import { NodeSDK } from "@opentelemetry/sdk-node";
+import { otelTelemetry } from "pi-harbor/otel";
+
+new NodeSDK({ serviceName: "chat" }).start();   // sends where OTEL_EXPORTER_OTLP_ENDPOINT says: any collector that takes OTLP
+createHarbor({ connectionString, name, telemetry: otelTelemetry() });
+```
+
+- **One trace per piece of work**, across sessions and servers: the request that sent a message, the run it started, the
+  agents that run handed work to, however deep, and the report of a background task's end. What stores an input or a task
+  keeps its trace with the row (`traceparent`, in `ph_calls.trace` and `ph_work.trace`), and whichever server or worker
+  takes it up goes on from there. The spans themselves go to your collector, never to Postgres.
+- **The spans** are pi-harbor's `pi.harbor.call` (a stored input, task or action taken up) and `pi.harbor.settled` (how a run
+  ended), Pi Durable's `pi.durable.submit` and `pi.durable.phase` (each model turn and tool call), and Pi AI's `pi.ai.request`
+  (tokens, cost, model). They hold ids and names, never what was said: the ids point into the transcript.
+- **Metrics** go the same way, with `OTEL_METRICS_EXPORTER=otlp`: how long steps take and how many tasks are live.
+- **Your own spans.** While a tool runs, its span is OpenTelemetry's active span, so a database query or HTTP request that
+  other instrumentation records there is under it. A `send()` made inside a span, such as a web framework's request span,
+  goes on in that span's trace.
+- Give every server and worker a `telemetry`. One without it records nothing of its own, and the agents it starts begin
+  traces of their own.
+- `pi-harbor/otel` needs only `@opentelemetry/api`; without an SDK it records nothing. For another backend, `telemetry` takes
+  any Pi `TelemetryContext` (`pi-harbor/telemetry`).
+- **To look at them here:** `mise run up` starts an [Aspire dashboard](https://aspire.dev/dashboard/) at
+  http://localhost:18588 and points the example at it ([`example/telemetry.ts`](example/telemetry.ts)).
+- **On Temporal workers** each attempt to run a session is a span too, `pi.harbor.temporal.activity`, in the same trace:
+  the workflow and run id, the attempt, the queue, how long it waited for a worker and how it ended. A session taken over
+  after its worker died shows as a second attempt. The trace's id travels in the workflow's input.
+- Not covered: Temporal's own SDK spans (its interceptors) are not joined to these.
+
+### What was said
+
+```ts
+createHarbor({ connectionString, name, telemetry: otelTelemetry(), traceContent: true }); // or { maxChars: 20_000 }
+```
+
+- Every model request is then a span of its own, `chat <model>`, with OpenTelemetry's GenAI attributes: `gen_ai.input.messages`
+  (what the request adds to the conversation: the user's message, the results of tools, a changed prompt),
+  `gen_ai.output.messages` (the answer, with its thinking and tool calls), the model, why it stopped and its tokens. Read in
+  order, a trace's spans are the whole trajectory, of every agent in it. Pi AI's span of the request is under it.
+- **Whoever can read your traces can then read your users' conversations.** It is off unless you turn it on; a server
+  without it adds none, so it can be on for some agents' servers only.
+- A text, a tool's arguments or a tool's result longer than `maxChars` (20,000) is cut, and says by how much. Images are
+  named, not kept. Tool definitions are not recorded, only their names.
+- **The trajectory is also in Postgres**, whole and without a collector: `session.transcript()`, `session.watch()` for every
+  conversation of a session, and `harbor.tasks.list({ under })` for the agents it started, each a session of its own. The
+  spans' ids (`pi.harbor.session.id`, Pi Durable's entry and task ids) point into it.
 
 ## Agents over MCP
 

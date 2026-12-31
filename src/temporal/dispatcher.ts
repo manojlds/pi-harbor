@@ -32,21 +32,21 @@ const LONGEST = 5 * 60_000;
 export function startTemporalDispatcher(harbor: Harbor, options: TemporalDispatchOptions): { stop(): Promise<void> } {
 	const { client, taskQueue, agents = harbor.workerAgents, idPrefix = "pi-harbor:", summary = ({ agent }) => agent, pollMs = 1_000, onerror = console.error } = options;
 	if (agents.length === 0) throw new Error("No agent runs on workers: define one with { on: \"workers\" }, or name some as `agents`");
-	const run: RunOptions = { maxRunMs: options.maxRunMs ?? 24 * 3_600_000, heartbeatMs: options.heartbeatMs ?? 15_000 };
+	const run: Omit<RunOptions, "trace"> = { maxRunMs: options.maxRunMs ?? 24 * 3_600_000, heartbeatMs: options.heartbeatMs ?? 15_000 };
 	/** Sessions seen to by this, until a worker takes them up: when to look again whether one has a workflow. */
 	const given = new Map<string, { readonly id: string; readonly epoch: number; readonly wait: number; readonly at: number }>();
 	let stopped = false;
 	let passing: Promise<void> | undefined;
 	let again = false;
 
-	const give = async (session: { id: string; agent: string; epoch: number }): Promise<void> => {
+	const give = async (session: { id: string; agent: string; epoch: number; trace: string | null }): Promise<void> => {
 		const key = `${session.id}:${session.epoch}`;
 		const later = (first: number) => {
 			const wait = Math.min(LONGEST, given.has(key) ? (given.get(key) as { wait: number }).wait * 2 : first);
 			given.set(key, { id: session.id, epoch: session.epoch, wait, at: Date.now() + wait });
 		};
 		try {
-			await client.workflow.start("harborSession", { workflowId: idPrefix + session.id, taskQueue, args: [session.id, run], staticSummary: summary(session) });
+			await client.workflow.start("harborSession", { workflowId: idPrefix + session.id, taskQueue, args: [session.id, { ...run, trace: session.trace }], staticSummary: summary(session) });
 			later(10_000);
 		} catch (error) {
 			// Another server was first, or its last workflow is just ending.

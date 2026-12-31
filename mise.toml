@@ -5,10 +5,19 @@ pnpm = "12.10.1"
 pitchfork = "2.17.0"
 "github:temporalio/cli" = "1.6.2"
 
+# Where the example sends its traces and metrics: the dashboard `mise run db` starts. For another collector that takes
+# OTLP, change the endpoint here or in `mise.local.toml`; set it to "" to send none.
+[env]
+OTEL_EXPORTER_OTLP_ENDPOINT = "http://127.0.0.1:18590"
+OTEL_EXPORTER_OTLP_PROTOCOL = "http/protobuf"
+OTEL_METRICS_EXPORTER = "otlp"
+# The example's traces hold what was said, to read a whole conversation in the dashboard. "0" keeps to ids.
+TRACE_CONTENT = "1"
+
 [tasks.db]
-description = "Start Postgres, with a database for the example (data in memory)"
+description = "Start Postgres, with a database for the example (data in memory), and the page for traces"
 run = [
-	"docker compose up -d --wait",
+	"docker compose --profile traces up -d --wait",
 	"docker compose exec -T pg psql -U harbor -tAc \"SELECT 1 FROM pg_database WHERE datname = 'example'\" | grep -q 1 || docker compose exec -T pg createdb -U harbor example",
 ]
 
@@ -18,7 +27,7 @@ run = "pnpm install --ignore-scripts"
 [tasks.up]
 description = "Start Postgres, Temporal, a worker and the chat server"
 depends = ["install", "db"]
-run = ["pitchfork start temporal worker server", "echo 'Chat: http://localhost:4010   Temporal: http://localhost:8234'"]
+run = ["pitchfork start temporal worker server", "echo 'Chat: http://localhost:4010   Temporal: http://localhost:8234   Traces: http://localhost:18588'"]
 
 [tasks.down]
 description = "Stop them, all but Postgres"

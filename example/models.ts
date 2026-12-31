@@ -1,10 +1,61 @@
-import { calculateCost, createModels, type Models } from "@earendil-works/pi-ai/models";
+import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
+import { calculateCost, createModels, createProvider, type Models } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import { textOf } from "../src/transcript.ts";
 
 /** Every provider Pi AI knows, each with the key its own tools use, such as `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. */
 export const realModels = builtinModels();
+
+/**
+ * A gateway that speaks OpenAI's chat completions, such as a company's own in front of several providers:
+ * `MODEL=gateway/<the model's name there>`, with `OPENAI_API_BASE` and `OPENAI_API_KEY`. What else it needs is in `.env` too:
+ *
+ * - `GATEWAY_HEADERS`: JSON of headers sent with every request, such as a second token or who pays.
+ * - `GATEWAY_COST`: US dollars per million tokens as `input,output,cacheRead,cacheWrite`. Without it requests cost 0,
+ *   and spending limits never hold.
+ * - `GATEWAY_COMPAT`: JSON of Pi AI's `compat` for the models behind it, such as `{"cacheControlFormat":"anthropic"}`.
+ * - `GATEWAY_CONTEXT`: the model's context window in tokens. Default 200,000.
+ */
+function gateway(modelId: string) {
+	const { OPENAI_API_BASE: base, OPENAI_API_KEY: apiKey } = process.env;
+	if (!base || !apiKey) throw new Error("MODEL=gateway/...: set OPENAI_API_BASE and OPENAI_API_KEY in the environment or .env");
+	const json = (name: string) => {
+		try {
+			return JSON.parse(process.env[name] || "{}") as Record<string, string>;
+		} catch {
+			throw new Error(`${name} must be JSON`);
+		}
+	};
+	const [input = 0, output = 0, cacheRead = 0, cacheWrite = 0] = (process.env.GATEWAY_COST ?? "").split(",").map(Number).filter(Number.isFinite);
+	const baseUrl = base.replace(/\/+$/, "").replace(/(\/v1)?$/, "/v1");
+	const headers = json("GATEWAY_HEADERS");
+	return createProvider({
+		id: "gateway",
+		name: "OpenAI-compatible gateway",
+		baseUrl,
+		headers,
+		auth: { apiKey: { name: "OPENAI_API_KEY", resolve: async () => ({ auth: { apiKey }, source: "OPENAI_API_KEY" }) } },
+		models: [
+			{
+				id: modelId,
+				name: modelId,
+				api: "openai-completions",
+				provider: "gateway",
+				baseUrl,
+				headers,
+				compat: json("GATEWAY_COMPAT"),
+				reasoning: true,
+				input: ["text"],
+				cost: { input, output, cacheRead, cacheWrite },
+				contextWindow: Number(process.env.GATEWAY_CONTEXT) || 200_000,
+				maxTokens: 16_384,
+				type: "chat",
+			},
+		],
+		api: openAICompletionsApi(),
+	});
+}
 
 /** `provider/model`, such as `anthropic/claude-sonnet-5-6`. */
 export const modelOf = (name: string): { provider: string; modelId: string } => {
@@ -17,6 +68,7 @@ export async function chosenModel(): Promise<string | undefined> {
 	const name = process.env.MODEL;
 	if (!name) return undefined;
 	const { provider, modelId } = modelOf(name);
+	if (provider === "gateway") realModels.setProvider(gateway(modelId));
 	if (realModels.getProvider(provider) === undefined) throw new Error(`MODEL=${name}: give it as provider/model, with one of these providers: ${realModels.getProviders().map((each) => each.id).join(", ")}`);
 	if (realModels.getModel(provider, modelId) === undefined) throw new Error(`MODEL=${name}: ${provider} has ${realModels.getModels(provider).map((each) => each.id).join(", ")}`);
 	if ((await realModels.checkAuth(provider)) === undefined) throw new Error(`MODEL=${name}: there is no API key for ${provider} in the environment or .env`);

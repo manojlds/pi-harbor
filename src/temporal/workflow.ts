@@ -6,9 +6,11 @@ import type { HarborActivities } from "./worker.ts";
 export interface RunOptions {
 	readonly maxRunMs: number;
 	readonly heartbeatMs: number;
+	/** The trace the session's work goes on in, as the harbor stored it: an id, nothing anyone said. */
+	readonly trace?: string | null;
 }
 
-export async function harborSession(session: string, { maxRunMs, heartbeatMs }: RunOptions): Promise<void> {
+export async function harborSession(session: string, { maxRunMs, heartbeatMs, trace = null }: RunOptions): Promise<void> {
 	const { runHarborSession, abortHarborSession } = proxyActivities<HarborActivities>({
 		startToCloseTimeout: maxRunMs,
 		heartbeatTimeout: heartbeatMs,
@@ -17,10 +19,10 @@ export async function harborSession(session: string, { maxRunMs, heartbeatMs }: 
 		cancellationType: "WAIT_CANCELLATION_COMPLETED",
 	});
 	try {
-		await runHarborSession(session);
+		await runHarborSession(session, trace);
 	} catch (error) {
 		// Only let go, it would have work again and get another workflow.
-		if (isCancellation(error)) await CancellationScope.nonCancellable(() => abortHarborSession(session));
+		if (isCancellation(error)) await CancellationScope.nonCancellable(() => abortHarborSession(session, trace));
 		throw error;
 	}
 }

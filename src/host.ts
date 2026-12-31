@@ -13,6 +13,9 @@ import { type HeldTasks, heldTasks, limitsRuns, type RunLimits, settleTask, star
 import { textOf } from "./transcript.ts";
 import { ModelSizes } from "./usage.ts";
 import { checkMaxCost, limitModels, noteSpender, overLimit, reasonOf, type Spending } from "./spending.ts";
+import { failed, type HarborTelemetry, parentOf, routed, spanned } from "./telemetry.ts";
+import type { TelemetryContext, TelemetrySpan } from "@earendil-works/pi-telemetry";
+import { contentModels, type TraceContent } from "./trace-content.ts";
 
 const context = BACKGROUND_CONTEXT;
 
@@ -178,15 +181,21 @@ export interface HostOptions {
 	readonly log?: (event: string, fields: Record<string, unknown>) => void;
 	readonly spending?: Spending;
 	readonly atOnce?: RunLimits;
+	readonly telemetry?: HarborTelemetry;
+	readonly traceContent?: boolean | TraceContent;
 }
 
 type Held = {
 	readonly sessionId: string;
+	/** Its agent's name. */
+	readonly name: string;
 	readonly agent: AgentDefinition;
 	readonly epoch: number;
 	readonly harness: Harness;
 	readonly gate: Gate;
 	readonly root: Conversation;
+	/** Makes the inputs admitted within `work` go on in `parent`'s trace. Without telemetry, only `work`. */
+	readonly under: <T>(parent: TelemetryContext | undefined, work: () => Promise<T>) => Promise<T>;
 	wake: Wake;
 	/** When it last had something to do, on this server's clock. */
 	busyAt: number;
@@ -217,7 +226,7 @@ class SettleFailed extends Error {}
 export const WAITING = `(c.owner IS NULL OR c.lease_until < now()) AND (c.active OR c.wake_at <= now()
 	OR EXISTS (SELECT 1 FROM ph_calls i WHERE i.session_id = c.session_id AND i.status = 'pending'))`;
 
-type CallRow = { id: string; session_id: string; request_id: string; kind: string; input: string };
+type CallRow = { id: string; session_id: string; request_id: string; kind: string; input: string; trace: string | null };
 
 /** Reports join the run under way at its next step, all that came by then, instead of a run each. */
 const isReport = (call: { kind: string; request_id: string }) => call.kind === INPUT_KIND && call.request_id.startsWith(REPORT);
@@ -444,7 +453,7 @@ export class SessionHost {
 					const found = await this.#options.pool.query<{ data: string | null }>("SELECT input::json ->> 'data' AS data FROM ph_work WHERE runs_in = $1 ORDER BY at, id LIMIT 1", [sessionId]);
 					return found.rows[0]?.data == null ? undefined : (JSON.parse(found.rows[0].data) as JsonValue);
 				},
-				tasks: heldTasks(this.#options.pool, sessionId, limitsRuns(this.#options.atOnce)),
+				tasks: heldTasks(this.#options.pool, sessionId, limitsRuns(this.#options.atOnce), this.#options.telemetry),
 				transact: (through, effect) =>
 					storage.transact(effect.key, effect.run, (id) =>
 						through.commit(async (tx) => {
@@ -455,6 +464,7 @@ export class SessionHost {
 				commit: (through, change, within, options) => commitWith(storage, through, change, within ?? context, options),
 			};
 			const gate = new Gate();
+			const route = this.#options.telemetry === undefined ? undefined : routed(this.#options.telemetry);
 			const agent = typeof factory === "function" ? await factory(session) : factory;
 			checkMaxCost(agent.maxCost);
 			await noteSpender(this.#options.pool, sessionId, agent.maxCost);
@@ -464,10 +474,15 @@ export class SessionHost {
 				storage,
 				{
 					// As a function, so that models the app looks up anew each time stay so.
-					models: () => limitModels(typeof agent.models === "function" ? agent.models() : agent.models, () => overLimit(this.#options.pool, sessionId, this.#options.spending ?? {})),
+					models: () => {
+						const limited = limitModels(typeof agent.models === "function" ? agent.models() : agent.models, () => overLimit(this.#options.pool, sessionId, this.#options.spending ?? {}));
+						const { traceContent } = this.#options;
+						return route === undefined || !traceContent ? limited : contentModels(limited, traceContent === true ? {} : traceContent);
+					},
 					registry: gate.guard(agent.registry),
 					settings: { steeringMode: "all", ...agent.settings },
 					env: agent.env,
+					...(route === undefined ? {} : { telemetry: route.telemetry }),
 					onWake: (wake) => {
 						if (held === undefined) early = wake;
 						else this.#onWake(held, wake);
@@ -484,11 +499,13 @@ export class SessionHost {
 			const root = await harness.root(context, { agent: { model: agent.model, instructions: agent.instructions, maxTurns: agent.maxTurns } });
 			held = {
 				sessionId,
+				name: agentName,
 				agent,
 				epoch,
 				harness,
 				gate,
 				root,
+				under: (parent, work) => (route === undefined || parent === undefined ? work() : route.under(parent, work)),
 				wake: early ?? harness.wake(),
 				busyAt: Date.now(),
 				writes: Promise.resolve(),
@@ -560,7 +577,7 @@ export class SessionHost {
 		if (this.#held.size === 0) return;
 		for (const held of this.#held.values()) held.ended.clear();
 		const waiting = await this.#options.pool.query<CallRow>(
-			`SELECT id, session_id, request_id, kind, input FROM ph_calls
+			`SELECT id, session_id, request_id, kind, input, trace FROM ph_calls
 			 WHERE session_id = ANY($1) AND status = 'pending' ORDER BY id`,
 			[[...this.#held.keys()]],
 		);
@@ -576,15 +593,31 @@ export class SessionHost {
 		}
 	}
 
+	/** What a call's spans say of it: ids and names, nothing anyone said. */
+	#spanOf(held: Held, call: CallRow) {
+		return { "pi.harbor.session.id": held.sessionId, "pi.harbor.agent": held.name, "pi.harbor.call.id": call.id, "pi.harbor.call.kind": call.kind };
+	}
+
+	/** The parent of a call's spans: the trace it was stored with, or the root. Undefined if nothing is traced. */
+	#traceOf(call: CallRow): TelemetryContext | undefined {
+		const { telemetry } = this.#options;
+		return telemetry === undefined ? undefined : parentOf(telemetry, call.trace);
+	}
+
 	async #run(held: Held, call: CallRow): Promise<void> {
-		const pool = this.#options.pool;
 		if (this.#held.get(held.sessionId) !== held) return;
+		await spanned(this.#traceOf(call), "pi.harbor.call", this.#spanOf(held, call), (span) => this.#runIn(held, call, span));
+	}
+
+	async #runIn(held: Held, call: CallRow, span: TelemetrySpan | undefined): Promise<void> {
+		const pool = this.#options.pool;
 		try {
 			// Marked active first: a server that dies right after starting work leaves a row others claim by.
 			held.busyAt = Date.now();
-			await pool.query("UPDATE ph_sessions SET active = true WHERE session_id = $1 AND epoch = $2", [
+			await pool.query("UPDATE ph_sessions SET active = true, trace = coalesce($3, trace) WHERE session_id = $1 AND epoch = $2", [
 				held.sessionId,
 				held.epoch,
+				call.trace,
 			]);
 			const input: unknown = JSON.parse(call.input);
 			if (call.kind === ABORT_KIND) {
@@ -598,7 +631,7 @@ export class SessionHost {
 				return;
 			}
 			if (call.kind === INPUT_KIND && held.agent.onSettled === undefined) {
-				await this.#admit(held, call, input as StoredInput);
+				await held.under(span, () => this.#admit(held, call, input as StoredInput));
 				// Removed only once admitted: after a crash in between, the request ID makes the second submit a no-op.
 				await pool.query("DELETE FROM ph_calls WHERE id = $1", [call.id]);
 				return;
@@ -616,8 +649,8 @@ export class SessionHost {
 				// crash the next owner comes by again, finds the same submission by its request ID, and waits in turn.
 				const ask = call.kind === ASK_KIND;
 				const submission = ask
-					? await held.root.submit({ type: "input", content: input as string, requestId: call.request_id, whenBusy: "followUp" }, context)
-					: await this.#admit(held, call, input as StoredInput);
+					? await held.under(span, () => held.root.submit({ type: "input", content: input as string, requestId: call.request_id, whenBusy: "followUp" }, context))
+					: await held.under(span, () => this.#admit(held, call, input as StoredInput));
 				held.asks++;
 				held.admitted.set(call.id, submission.id);
 				void submission
@@ -633,7 +666,10 @@ export class SessionHost {
 					.then(
 						async (answer) => {
 							if (ask) return this.#settle(call.id, "done", answer.status === "done" ? { status: "done", text: answer.text } : { status: "unanswered", reason: answer.reason });
-							await this.#settled(held, call, answer);
+							await spanned(this.#traceOf(call), "pi.harbor.settled", { ...this.#spanOf(held, call), "pi.harbor.outcome": answer.status, ...(answer.status === "done" ? {} : { "pi.harbor.reason": answer.reason }) }, async (ending) => {
+								if (answer.status !== "done" && answer.reason !== "aborted") ending?.setStatus({ status: "error", error: { name: answer.reason, message: typeof answer.detail === "string" ? answer.detail.slice(0, 500) : answer.reason } });
+								await this.#settled(held, call, answer);
+							});
 						},
 						// The Harness closed or failed under the wait: the call stays for the next owner.
 						() => {},
@@ -661,6 +697,7 @@ export class SessionHost {
 			// A session lost meanwhile failed for that reason: the call stays pending for whoever holds it now.
 			if (this.#held.get(held.sessionId) !== held) return;
 			this.#log("call_failed", { session: held.sessionId, kind: call.kind, error: String(error) });
+			failed(span, "CallFailed", error);
 			if (error instanceof InputRefused) await this.#settled(held, call, { status: "unanswered", reason: "refused", detail: error.message }).catch(() => {});
 			if (![INPUT_KIND, ASK_KIND, TASK_KIND, SIGNAL_KIND].includes(call.kind)) await this.#settle(call.id, "failed", String((error as Error).message ?? error)).catch(() => {});
 		} finally {

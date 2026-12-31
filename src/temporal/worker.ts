@@ -2,10 +2,11 @@ import { fileURLToPath } from "node:url";
 import { ApplicationFailure, Context } from "@temporalio/activity";
 import { type NativeConnection, Worker, type WorkerOptions } from "@temporalio/worker";
 import type { Harbor } from "../harbor.ts";
+import { parentOf, spanned } from "../telemetry.ts";
 
 export interface HarborActivities {
-	runHarborSession(session: string): Promise<void>;
-	abortHarborSession(session: string): Promise<void>;
+	runHarborSession(session: string, trace?: string | null): Promise<void>;
+	abortHarborSession(session: string, trace?: string | null): Promise<void>;
 }
 
 export interface TemporalWorkerOptions {
@@ -31,26 +32,59 @@ export interface TemporalWorkerOptions {
 export async function createTemporalWorker(harbor: Harbor, options: TemporalWorkerOptions): Promise<Worker> {
 	const { connection, taskQueue, namespace = "default", maxSessions = 100, drainMs = 60_000 } = options;
 	/** `work` with heartbeats, by which Temporal knows this worker lives, and says when to stop. */
-	const beating = async <T>(work: (context: Context) => Promise<T>): Promise<T> => {
+	/**
+	 * Also a span of each attempt, in the trace of the session's work: which workflow and attempt ran it, on which queue,
+	 * how long it waited for a worker, and how it ended. A worker that was killed leaves none; the next attempt's says so.
+	 */
+	const beating = async (session: string, trace: string | null | undefined, work: (context: Context) => Promise<string>): Promise<void> => {
 		const context = Context.current();
 		context.heartbeat();
 		const timer = setInterval(() => context.heartbeat(), Math.min(5_000, (context.info.heartbeatTimeoutMs ?? 15_000) / 3));
+		const { info } = context;
+		const { telemetry } = harbor;
 		try {
-			return await work(context);
+			await spanned(
+				telemetry === undefined ? undefined : parentOf(telemetry, trace),
+				"pi.harbor.temporal.activity",
+				{
+					"pi.harbor.session.id": session,
+					"pi.harbor.temporal.activity": info.activityType,
+					"pi.harbor.temporal.workflow.id": info.workflowExecution?.workflowId,
+					"pi.harbor.temporal.run.id": info.workflowExecution?.runId,
+					"pi.harbor.temporal.attempt": info.attempt,
+					"pi.harbor.temporal.task_queue": info.taskQueue,
+					"pi.harbor.temporal.namespace": namespace,
+					"pi.harbor.temporal.waited_ms": Math.max(0, Date.now() - info.currentAttemptScheduledTimestampMs),
+				},
+				async (span) => {
+					try {
+						// Run first: without a span, the call below would not even ask for it.
+						const outcome = await work(context);
+						span?.setAttributes({ "pi.harbor.outcome": outcome });
+					} catch (error) {
+						// Handing the session to another worker, or being cancelled, is not a failure of the work.
+						const handed = error instanceof ApplicationFailure && error.type === "WorkerStopping";
+						span?.setAttributes({ "pi.harbor.outcome": handed ? "stopped" : context.cancellationSignal.aborted ? "cancelled" : "failed" });
+						if (handed || context.cancellationSignal.aborted) span?.setStatus({ status: "ok" });
+						throw error;
+					}
+				},
+			);
 		} finally {
 			clearInterval(timer);
 		}
 	};
 	const activities: HarborActivities = {
-		runHarborSession: (session) =>
-			beating(async ({ cancellationSignal, cancelled }) => {
+		runHarborSession: (session, trace) =>
+			beating(session, trace, async ({ cancellationSignal, cancelled }) => {
 				const ended = await harbor.run(session, { signal: cancellationSignal });
 				if (cancellationSignal.aborted) await cancelled; // throws why
 				if (ended === "stopped") throw ApplicationFailure.create({ message: "This worker is stopping: another one goes on with the session", type: "WorkerStopping", nextRetryDelay: 100 });
+				return ended;
 			}),
-		abortHarborSession: (session) =>
-			beating(async ({ info }) => {
-				if ((await harbor.sessions.get(session).info()) === undefined) return;
+		abortHarborSession: (session, trace) =>
+			beating(session, trace, async ({ info }) => {
+				if ((await harbor.sessions.get(session).info()) === undefined) return "gone";
 				// A step of its own, so that a second attempt does not stop what was asked of the session since.
 				let done = false;
 				const aborted = harbor.sessions.get(session).abort({ timeoutMs: 600_000, requestId: `temporal:${info.workflowExecution?.runId}` }).finally(() => { done = true; });
@@ -60,6 +94,7 @@ export async function createTemporalWorker(harbor: Harbor, options: TemporalWork
 					await new Promise((resolve) => setTimeout(resolve, 50));
 				}
 				await aborted;
+				return "aborted";
 			}),
 	};
 	const here = fileURLToPath(import.meta.url);
